@@ -291,6 +291,31 @@ class MemSlateRouter:
             if tail == ["profile"] and method == "POST":
                 return 200, self.engine.get_profile(ns, self._json_body(raw_body))
 
+            # /ns/{namespace}/graph & /ns/{namespace}/dream
+            if tail == ["graph"] and method == "GET":
+                inc_sup = query_params.get("includeSuperseded", ["false"])[0].lower() == "true"
+                return 200, self.engine.graph.get_namespace_graph(ns, include_superseded=inc_sup)
+
+            if tail == ["graph", "traverse"] and method == "POST":
+                body = self._json_body(raw_body)
+                entity = str(body.get("entity") or "").strip()
+                if not entity:
+                    raise MemSlateError("'entity' is required for graph traversal", status_code=400)
+                return 200, self.engine.graph.traverse(
+                    ns,
+                    seed_entity=entity,
+                    max_hops=int(body.get("maxHops", 2)),
+                    include_superseded=bool(body.get("includeSuperseded", False)),
+                )
+
+            if tail == ["dream"] and method == "POST":
+                body = self._json_body(raw_body)
+                return 200, self.engine.graph.consolidate_namespace(
+                    ns,
+                    min_cluster_size=int(body.get("minClusterSize", 2)),
+                    similarity_threshold=float(body.get("similarityThreshold", 0.25)),
+                )
+
             # /ns/{namespace}/profile/buckets
             if tail == ["profile", "buckets"]:
                 if method == "GET":

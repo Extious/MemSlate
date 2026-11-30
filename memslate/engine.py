@@ -16,6 +16,7 @@ from memslate.embeddings import (
     unpack_vector,
 )
 from memslate.extractor import ExtractedFact, ExtractionService, chunk_text
+from memslate.graph import GraphManager
 from memslate.storage import SQLiteStore, lexical_overlap_score, matches_filter
 
 NAMESPACE_RE = re.compile(r"^[a-zA-Z0-9_:-]+$")
@@ -50,8 +51,12 @@ class MemSlateEngine:
         self.store = SQLiteStore(self.config.resolved_db_path())
         self.embedder = EmbeddingService(self.config)
         self.extractor = ExtractionService(self.config)
+        self.graph = GraphManager(self)
+        if getattr(self.config, 'enable_dreaming_worker', False):
+            self.graph.start_background_worker()
 
     def close(self) -> None:
+        self.graph.stop_background_worker()
         self.store.close()
 
     # ------------------------------------------------------------------
@@ -170,6 +175,8 @@ class MemSlateEngine:
         self.store.execute("DELETE FROM chunks WHERE namespace = ?", (ns,))
         self.store.execute("DELETE FROM memories WHERE namespace = ?", (ns,))
         self.store.execute("DELETE FROM documents WHERE namespace = ?", (ns,))
+        self.store.execute("DELETE FROM entity_relations WHERE namespace = ?", (ns,))
+        self.store.execute("DELETE FROM entities WHERE namespace = ?", (ns,))
         self.store.execute("DELETE FROM profile_buckets WHERE namespace = ?", (ns,))
         self.store.execute("DELETE FROM namespaces WHERE namespace = ?", (ns,))
         self.store.commit()
@@ -488,6 +495,7 @@ class MemSlateEngine:
         ]
         self.store.remove_fts(old_mem_ids)
         self.store.execute("DELETE FROM memories WHERE namespace = ? AND document_id = ?", (ns, doc_id))
+        self.graph.purge_document_graph(ns, doc_id)
 
         doc_vec = pack_vector(self.embedder.embed_one(new_content[:4000]))
         self.store.execute(
@@ -648,6 +656,14 @@ class MemSlateEngine:
             )
             self.store.index_fts(mem_id, namespace, "memory", fact.content)
             created_ids.append(mem_id)
+
+        mem_records = [
+            {"id": cid, "subject": f.subject, "predicate": f.predicate, "object_value": f.object_value}
+            for cid, f in zip(created_ids, facts[:len(created_ids)])
+        ]
+        self.graph.index_document_graph(namespace, doc_id, text, mem_records, ts)
+        if self.graph._worker_thread is not None and self.graph._worker_thread.is_alive():
+            self.graph.enqueue_dreaming(namespace)
 
         return created_ids
 
@@ -934,6 +950,7 @@ class MemSlateEngine:
             ]
             self.store.remove_fts(c_ids + m_ids)
             self.store.execute("DELETE FROM chunks WHERE namespace = ? AND document_id = ?", (ns, doc_id))
+            self.graph.purge_document_graph(ns, str(doc_id))
             self.store.execute("DELETE FROM memories WHERE namespace = ? AND document_id = ?", (ns, doc_id))
             self.store.execute("DELETE FROM documents WHERE namespace = ? AND id = ?", (ns, doc_id))
             deleted += 1
@@ -1076,11 +1093,35 @@ class MemSlateEngine:
                         """,
                         (ns, r["document_id"], r["id"]),
                     ).fetchall()
-                    entry["related"] = [
+                    rel_items = [
                         {"id": s["id"], "memory": s["content"]}
                         for s in sibs
                         if matches_filter(json.loads(s["metadata_json"] or "{}"), s["group_name"], filter_spec)
                     ]
+                    seen_rel = {x["id"] for x in rel_items} | {r["id"]}
+                    ent_rows = self.store.execute(
+                        "SELECT source_entity, target_entity FROM entity_relations WHERE namespace = ? AND document_id = ? AND status = 'active'",
+                        (ns, r["document_id"]),
+                    ).fetchall()
+                    shared_ents = ({er["source_entity"] for er in ent_rows} | {er["target_entity"] for er in ent_rows}) - {"user"}
+                    if shared_ents and len(rel_items) < 5:
+                        eph = ",".join("?" for _ in shared_ents)
+                        linked_docs = self.store.execute(
+                            f"SELECT DISTINCT document_id FROM entity_relations WHERE namespace = ? AND status = 'active' AND (source_entity IN ({eph}) OR target_entity IN ({eph}))",
+                            [ns, *shared_ents, *shared_ents],
+                        ).fetchall()
+                        other_docs = [ld["document_id"] for ld in linked_docs if ld["document_id"] and ld["document_id"] != r["document_id"]]
+                        if other_docs:
+                            dph = ",".join("?" for _ in other_docs)
+                            g_mems = self.store.execute(
+                                f"SELECT id, content, metadata_json, group_name FROM memories WHERE namespace = ? AND document_id IN ({dph}) AND status = 'active' LIMIT 5",
+                                [ns, *other_docs],
+                            ).fetchall()
+                            for gm in g_mems:
+                                if gm["id"] not in seen_rel and matches_filter(json.loads(gm["metadata_json"] or "{}"), gm["group_name"], filter_spec):
+                                    rel_items.append({"id": gm["id"], "memory": gm["content"]})
+                                    seen_rel.add(gm["id"])
+                    entry["related"] = rel_items[:5]
                 candidates.append(entry)
 
         if mode in ("hybrid", "chunks"):

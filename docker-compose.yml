@@ -1,0 +1,26 @@
+services:
+  memslate:
+    build: .
+    container_name: memslate
+    restart: unless-stopped
+    ports:
+      - "${MEMSLATE_PORT:-6767}:6767"
+    environment:
+      - MEMSLATE_HOST=0.0.0.0
+      - MEMSLATE_PORT=6767
+      - MEMSLATE_DATA_DIR=/data
+      - MEMSLATE_API_KEY=${MEMSLATE_API_KEY:-}
+      - MEMSLATE_EMBEDDING_PROVIDER=${MEMSLATE_EMBEDDING_PROVIDER:-local}
+      - MEMSLATE_EMBEDDING_BASE_URL=${MEMSLATE_EMBEDDING_BASE_URL:-https://api.openai.com/v1}
+      - MEMSLATE_EMBEDDING_API_KEY=${MEMSLATE_EMBEDDING_API_KEY:-}
+      - MEMSLATE_EMBEDDING_MODEL=${MEMSLATE_EMBEDDING_MODEL:-text-embedding-3-small}
+      - MEMSLATE_EMBEDDING_DIMENSIONS=${MEMSLATE_EMBEDDING_DIMENSIONS:-384}
+      - MEMSLATE_LLM_PROVIDER=${MEMSLATE_LLM_PROVIDER:-heuristic}
+      - MEMSLATE_LLM_BASE_URL=${MEMSLATE_LLM_BASE_URL:-https://api.openai.com/v1}
+      - MEMSLATE_LLM_API_KEY=${MEMSLATE_LLM_API_KEY:-}
+      - MEMSLATE_LLM_MODEL=${MEMSLATE_LLM_MODEL:-gpt-4o-mini}
+    volumes:
+      - memslate_data:/data
+
+volumes:
+  memslate_data:

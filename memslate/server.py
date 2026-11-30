@@ -12,6 +12,7 @@ from memslate import __version__
 from memslate.config import MemSlateConfig
 from memslate.connectors import ConnectorManager
 from memslate.engine import MemSlateEngine, MemSlateError
+from memslate.mcp_server import MemSlateMCPServer
 
 
 def _parse_multipart(content_type: str, raw_body: bytes) -> tuple[dict[str, str], dict[str, tuple[str, str, bytes]]]:
@@ -47,6 +48,8 @@ class MemSlateRouter:
         self.engine = engine
         if not hasattr(self.engine, "connectors"):
             self.engine.connectors = ConnectorManager(self.engine)  # type: ignore[attr-defined]
+        if not hasattr(self.engine, "mcp"):
+            self.engine.mcp = MemSlateMCPServer(self.engine)  # type: ignore[attr-defined]
 
     @property
     def connectors(self) -> ConnectorManager:
@@ -127,6 +130,17 @@ class MemSlateRouter:
         raw_body: bytes,
     ) -> tuple[int, dict[str, Any]]:
         # --------------------------------------------------------------
+        # Native Streamable HTTP MCP JSON-RPC 2.0 Endpoint (/mcp and /ns/{ns}/mcp)
+        if method == "POST" and (
+            segments == ["mcp"] or (len(segments) == 3 and segments[0] == "ns" and segments[2] == "mcp")
+        ):
+            ns_override = segments[1] if len(segments) == 3 else None
+            rpc_payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+            rpc_resp = self.engine.mcp.handle_payload(rpc_payload, namespace_override=ns_override)  # type: ignore[attr-defined]
+            if rpc_resp is None:
+                return 202, {"acknowledged": True}
+            return 200, rpc_resp  # type: ignore[return-value]
+
         # v5 Organization, Global Connectors & Namespace Routes
         # --------------------------------------------------------------
         if segments in (["namespaces"], ["ns"]) and method == "GET":

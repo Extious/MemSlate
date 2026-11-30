@@ -39,6 +39,7 @@ dev = [
 
 [project.scripts]
 memslate = "memslate.__main__:main"
+memslate-mcp = "memslate.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["memslate*"]

@@ -1,0 +1,329 @@
+"""Query rewriting (multi-query expansion) and Cross-Encoder / proximity reranking."""
+
+from __future__ import annotations
+
+import collections
+import json
+import math
+import re
+import urllib.request
+from typing import Any, Callable
+
+from memslate.config import MemSlateConfig
+
+USER_AGENT = (
+    "Mozilla/5.0 (compatible; Google-Agent; "
+    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+)
+
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+")
+
+_STOPWORDS = {
+    "a",
+    "an",
+    "the",
+    "is",
+    "are",
+    "was",
+    "were",
+    "do",
+    "does",
+    "did",
+    "can",
+    "could",
+    "would",
+    "please",
+    "tell",
+    "me",
+    "remind",
+    "about",
+    "what",
+    "where",
+    "when",
+    "who",
+    "which",
+    "how",
+    "wait",
+    "hey",
+    "in",
+    "on",
+    "of",
+    "to",
+    "for",
+}
+
+# Bilingual intent & synonym expansion map for offline query rewriting
+_SYNONYM_EXPANSIONS: dict[str, list[str]] = {
+    "live": ["live", "moved", "reside", "city", "location"],
+    "lives": ["live", "moved", "reside", "city", "location"],
+    "where": ["live", "moved", "location", "works"],
+    "home": ["live", "moved", "city"],
+    "city": ["live", "moved", "San Francisco", "New York", "Seattle"],
+    "work": ["work", "works", "employer", "company", "role"],
+    "job": ["work", "works", "role", "employer"],
+    "company": ["works at", "employer", "corp"],
+    "editor": ["editor", "IDE", "prefer", "use", "Neovim", "Cursor", "VS Code"],
+    "ide": ["IDE", "editor", "prefer", "use"],
+    "database": ["database", "PostgreSQL", "SQLite", "Redis", "uses"],
+    "db": ["database", "PostgreSQL", "SQLite", "uses"],
+    "住": ["住在", "搬到", "定居", "城市"],
+    "工作": ["工作", "任职", "公司", "负责"],
+    "编辑器": ["编辑器", "习惯用", "偏好", "IDE"],
+}
+
+_CN_NOISE_RE = re.compile(r"^(?:请问|帮我查一下|能告诉我|你还记得|我想知道|查询一下)")
+
+
+def tokenize(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall((text or "").lower()):
+        if "\u4e00" <= raw[0] <= "\u9fff":
+            # Emit individual CJK characters + 2-char words for high recall
+            tokens.extend(list(raw))
+            for i in range(len(raw) - 1):
+                tokens.append(raw[i : i + 2])
+        else:
+            tokens.append(raw)
+    return tokens
+
+
+class QueryRewriter:
+    """Rewrites conversational queries into denoised & synonym-expanded retrieval sub-queries."""
+
+    def __init__(
+        self,
+        config: MemSlateConfig,
+        llm_transport: Callable[[str], list[str]] | None = None,
+    ) -> None:
+        self.config = config
+        self.llm_transport = llm_transport
+
+    def rewrite(self, query: str) -> list[str]:
+        raw = (query or "").strip()
+        if not raw:
+            return []
+
+        if self.llm_transport is not None:
+            custom = [q.strip() for q in self.llm_transport(raw) if q.strip()]
+            if custom:
+                return list(dict.fromkeys([raw, *custom]))[:4]
+
+        if self.config.llm_provider.lower() == "openai" and self.config.llm_api_key:
+            try:
+                llm_queries = self._rewrite_via_llm(raw)
+                if llm_queries:
+                    return list(dict.fromkeys([raw, *llm_queries]))[:4]
+            except Exception:
+                pass
+
+        return self._rewrite_heuristic(raw)
+
+    def _rewrite_heuristic(self, query: str) -> list[str]:
+        variants: list[str] = [query]
+        cleaned_cn = _CN_NOISE_RE.sub("", query).rstrip("？?。！! ")
+        if cleaned_cn and cleaned_cn != query:
+            variants.append(cleaned_cn)
+
+        words = re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", cleaned_cn or query)
+        core_terms = [w for w in words if w.lower() not in _STOPWORDS]
+        if core_terms:
+            denoised = " ".join(core_terms)
+            if denoised.lower() != query.lower():
+                variants.append(denoised)
+
+        expanded_terms: list[str] = []
+        for w in core_terms:
+            wl = w.lower()
+            if wl in _SYNONYM_EXPANSIONS:
+                expanded_terms.extend(_SYNONYM_EXPANSIONS[wl][:3])
+        if expanded_terms:
+            expansion_query = " ".join(dict.fromkeys([*core_terms, *expanded_terms]))
+            variants.append(expansion_query)
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for v in variants:
+            key = v.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                deduped.append(v.strip())
+        return deduped[:4]
+
+    def _rewrite_via_llm(self, query: str) -> list[str]:
+        url = self.config.llm_base_url.rstrip("/") + "/chat/completions"
+        payload = {
+            "model": self.config.llm_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Rewrite the user's conversational search query into 1 to 3 concise keyword/semantic "
+                        "queries optimized for hybrid memory & RAG retrieval. Return JSON: {'queries': ['...']}."
+                    ),
+                },
+                {"role": "user", "content": query},
+            ],
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.config.llm_api_key}",
+                "User-Agent": USER_AGENT,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        parsed = json.loads(body["choices"][0]["message"]["content"])
+        return [str(q).strip() for q in parsed.get("queries", []) if str(q).strip()]
+
+
+class RerankerService:
+    """Cross-encoder API (/v1/rerank), LLM listwise, and local IDF+span proximity reranker."""
+
+    def __init__(
+        self,
+        config: MemSlateConfig,
+        rerank_transport: Callable[[str, list[str]], list[float]] | None = None,
+    ) -> None:
+        self.config = config
+        self.rerank_transport = rerank_transport
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        mode: str = "order",
+    ) -> list[dict[str, Any]]:
+        if not candidates or mode == "none":
+            return candidates
+
+        texts = [str(c.get("memory") or c.get("chunk") or "") for c in candidates]
+        cross_scores = self._compute_cross_scores(query, texts)
+
+        for cand, c_score in zip(candidates, cross_scores):
+            base = float(cand.get("score", 0.0))
+            blended = min(1.0, 0.60 * c_score + 0.40 * base)
+            cand["rerankScore"] = round(c_score, 4)
+            cand["score"] = round(blended, 4)
+
+        if mode == "aggregate":
+            # Boost candidates backed by multiple corroborating hits from the same source document
+            doc_counts: dict[str, int] = collections.Counter(
+                str(c.get("documentId") or "") for c in candidates if c.get("documentId")
+            )
+            doc_peak: dict[str, float] = collections.defaultdict(float)
+            for c in candidates:
+                did = str(c.get("documentId") or "")
+                if did:
+                    doc_peak[did] = max(doc_peak[did], float(c["score"]))
+
+            for c in candidates:
+                did = str(c.get("documentId") or "")
+                if did and doc_counts[did] > 1:
+                    support_bonus = min(0.12, 0.04 * (doc_counts[did] - 1))
+                    agg_score = 0.75 * float(c["score"]) + 0.25 * doc_peak[did] + support_bonus
+                    c["score"] = round(min(1.0, agg_score), 4)
+
+        candidates.sort(key=lambda item: (item["score"], item.get("createdAt", "")), reverse=True)
+        return candidates
+
+    def _compute_cross_scores(self, query: str, documents: list[str]) -> list[float]:
+        if self.rerank_transport is not None:
+            return [max(0.0, min(1.0, float(s))) for s in self.rerank_transport(query, documents)]
+
+        provider = self.config.rerank_provider.lower()
+        if provider in ("rerank_api", "cohere", "jina", "vllm") and self.config.rerank_base_url:
+            try:
+                return self._score_via_rerank_api(query, documents)
+            except Exception:
+                pass
+
+        return self._score_local_proximity_idf(query, documents)
+
+    def _score_via_rerank_api(self, query: str, documents: list[str]) -> list[float]:
+        url = self.config.rerank_base_url.rstrip("/") + "/rerank"
+        payload = {
+            "model": self.config.rerank_model,
+            "query": query,
+            "documents": documents,
+            "top_n": len(documents),
+        }
+        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
+        if self.config.rerank_api_key:
+            headers["Authorization"] = f"Bearer {self.config.rerank_api_key}"
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+
+        scores = [0.0] * len(documents)
+        for item in body.get("results", []):
+            idx = int(item["index"])
+            raw_s = float(item.get("relevance_score", item.get("score", 0.0)))
+            # Normalize logits if outside [0, 1] via sigmoid
+            norm_s = raw_s if 0.0 <= raw_s <= 1.0 else 1.0 / (1.0 + math.exp(-raw_s))
+            if 0 <= idx < len(scores):
+                scores[idx] = norm_s
+        return scores
+
+    @staticmethod
+    def _score_local_proximity_idf(query: str, documents: list[str]) -> list[float]:
+        """Cross-score query-document pairs using IDF-weighted coverage, bigrams, and span tightness."""
+        q_tokens = [t for t in tokenize(query) if t not in _STOPWORDS] or tokenize(query)
+        if not q_tokens:
+            return [0.0 for _ in documents]
+
+        doc_tokens_list = [tokenize(d) for d in documents]
+        n_docs = len(documents)
+
+        # Compute smoothed IDF across candidate set
+        idf: dict[str, float] = {}
+        for qt in set(q_tokens):
+            df = sum(1 for dt in doc_tokens_list if qt in dt)
+            idf[qt] = math.log(1.0 + (n_docs + 1.0) / (df + 1.0))
+
+        total_q_idf = sum(idf[t] for t in set(q_tokens)) or 1.0
+        q_bigrams = {(q_tokens[i], q_tokens[i + 1]) for i in range(len(q_tokens) - 1)}
+        q_lower = query.strip().lower()
+
+        scores: list[float] = []
+        for raw_doc, d_tokens in zip(documents, doc_tokens_list):
+            if not d_tokens:
+                scores.append(0.0)
+                continue
+
+            d_set = set(d_tokens)
+            matched_idf = sum(idf[t] for t in set(q_tokens) if t in d_set)
+            idf_cov = matched_idf / total_q_idf
+
+            # Ordered bigram overlap
+            bigram_score = 0.0
+            if q_bigrams and len(d_tokens) >= 2:
+                d_bigrams = {(d_tokens[i], d_tokens[i + 1]) for i in range(len(d_tokens) - 1)}
+                bigram_score = len(q_bigrams & d_bigrams) / len(q_bigrams)
+
+            # Minimal window span proximity for matched query tokens
+            positions = [idx for idx, tok in enumerate(d_tokens) if tok in set(q_tokens)]
+            span_score = 0.0
+            if len(positions) >= 2:
+                span_width = positions[-1] - positions[0] + 1
+                ideal = len(set(q_tokens))
+                span_score = min(1.0, ideal / max(ideal, span_width))
+            elif len(positions) == 1:
+                span_score = 0.5
+
+            exact_substr = 0.15 if q_lower and q_lower in raw_doc.lower() else 0.0
+            final = min(1.0, 0.50 * idf_cov + 0.25 * bigram_score + 0.25 * span_score + exact_substr)
+            scores.append(final)
+
+        return scores

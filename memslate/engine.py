@@ -17,6 +17,7 @@ from memslate.embeddings import (
 )
 from memslate.extractor import ExtractedFact, ExtractionService, chunk_text
 from memslate.graph import GraphManager
+from memslate.reranker import QueryRewriter, RerankerService
 from memslate.storage import SQLiteStore, lexical_overlap_score, matches_filter
 
 NAMESPACE_RE = re.compile(r"^[a-zA-Z0-9_:-]+$")
@@ -52,6 +53,8 @@ class MemSlateEngine:
         self.embedder = EmbeddingService(self.config)
         self.extractor = ExtractionService(self.config)
         self.graph = GraphManager(self)
+        self.rewriter = QueryRewriter(self.config)
+        self.reranker = RerankerService(self.config)
         if getattr(self.config, 'enable_dreaming_worker', False):
             self.graph.start_background_worker()
 
@@ -1035,9 +1038,33 @@ class MemSlateEngine:
         rerank = str(payload.get("rerank") or "none").lower()
         if rerank not in ("none", "order", "aggregate"):
             raise MemSlateError("rerank must be 'none', 'order', or 'aggregate'", status_code=400)
+        rewrite_flag = bool(payload.get("rewriteQuery", False))
+        active_queries = self.rewriter.rewrite(query) if rewrite_flag else [query]
 
-        q_vec = self.embedder.embed_one(query)
-        fts_map = self.store.fts_scores(ns, query)
+        q_bundles = [
+            (qv, self.embedder.embed_one(qv), self.store.fts_scores(ns, qv))
+            for qv in active_queries
+        ]
+
+        def _score_item(item_id: str, content_str: str, emb_blob: bytes) -> float:
+            item_vec = unpack_vector(emb_blob)
+            best = 0.0
+            hits = 0
+            for qv, qv_vec, qv_fts in q_bundles:
+                vec_s = cosine_similarity(qv_vec, item_vec)
+                bm25_s = qv_fts.get(item_id, 0.0)
+                lex_s = lexical_overlap_score(qv, content_str)
+                s = min(1.0, 0.55 * vec_s + 0.25 * max(bm25_s, lex_s) + 0.20 * lex_s)
+                if vec_s > 0.85:
+                    s = max(s, vec_s)
+                if s >= max(0.15, threshold * 0.8):
+                    hits += 1
+                if s > best:
+                    best = s
+            if hits > 1:
+                best = min(1.0, best + 0.03 * (hits - 1))
+            return best
+
         candidates: list[dict[str, Any]] = []
 
         if mode in ("hybrid", "memories"):
@@ -1050,12 +1077,7 @@ class MemSlateEngine:
                 meta = json.loads(r["metadata_json"] or "{}")
                 if not matches_filter(meta, r["group_name"], filter_spec):
                     continue
-                vec_score = cosine_similarity(q_vec, unpack_vector(r["embedding"]))
-                bm25_score = fts_map.get(r["id"], 0.0)
-                lex_score = lexical_overlap_score(query, r["content"])
-                blended = min(1.0, 0.55 * vec_score + 0.25 * max(bm25_score, lex_score) + 0.20 * lex_score)
-                if vec_score > 0.85:
-                    blended = max(blended, vec_score)
+                blended = _score_item(r["id"], r["content"], r["embedding"])
                 if blended < threshold:
                     continue
 
@@ -1133,12 +1155,7 @@ class MemSlateEngine:
                 meta = json.loads(r["metadata_json"] or "{}")
                 if not matches_filter(meta, r["group_name"], filter_spec):
                     continue
-                vec_score = cosine_similarity(q_vec, unpack_vector(r["embedding"]))
-                bm25_score = fts_map.get(r["id"], 0.0)
-                lex_score = lexical_overlap_score(query, r["content"])
-                blended = min(1.0, 0.55 * vec_score + 0.25 * max(bm25_score, lex_score) + 0.20 * lex_score)
-                if vec_score > 0.85:
-                    blended = max(blended, vec_score)
+                blended = _score_item(r["id"], r["content"], r["embedding"])
                 if blended < threshold:
                     continue
 
@@ -1168,14 +1185,16 @@ class MemSlateEngine:
                 candidates.append(entry)
 
         if rerank in ("order", "aggregate"):
-            for c in candidates:
-                text_val = c.get("memory") or c.get("chunk") or ""
-                exact_bonus = 0.08 if query.lower() in text_val.lower() else 0.0
-                c["score"] = round(min(1.0, float(c["score"]) + exact_bonus), 4)
+            rerank_query = " ".join(dict.fromkeys(active_queries[:2])) if rewrite_flag else query
+            candidates = self.reranker.rerank(rerank_query, candidates, mode=rerank)
+        else:
+            candidates.sort(key=lambda item: (item["score"], item.get("createdAt", "")), reverse=True)
 
-        candidates.sort(key=lambda item: (item["score"], item.get("createdAt", "")), reverse=True)
         top = candidates[:limit]
-        return {"results": top, "count": len(top), "searchMode": mode}
+        response: dict[str, Any] = {"results": top, "count": len(top), "searchMode": mode}
+        if rewrite_flag:
+            response["rewrittenQueries"] = active_queries
+        return response
 
     # ------------------------------------------------------------------
     # Profiles & Namespace Buckets (v5)

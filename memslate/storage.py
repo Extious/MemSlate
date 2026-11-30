@@ -1,8 +1,7 @@
-"""Disk-backed SQLite WAL storage with FTS5 BM25, binary float32 vectors, and metadata filtering."""
+"""Disk-backed SQLite WAL storage with FTS5 BM25, vectors, entity graph, and connector state."""
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import sqlite3
@@ -36,7 +35,6 @@ def matches_filter(metadata: dict[str, Any], group_name: str | None, filter_spec
             elif actual != expected:
                 return False
 
-    # Also allow direct top-level key matching when callers pass flat filter dicts
     reserved = {"group", "metadata", "AND", "OR"}
     for k, expected in filter_spec.items():
         if k in reserved:
@@ -69,7 +67,7 @@ def lexical_overlap_score(query: str, candidate: str) -> float:
 
 
 class SQLiteStore:
-    """Thread-safe SQLite WAL store supporting namespaces, documents, chunks, memories, and buckets."""
+    """Thread-safe SQLite WAL store supporting namespaces, documents, chunks, memories, graph, and connectors."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = str(db_path)
@@ -140,6 +138,8 @@ class SQLiteStore:
                     ON documents (namespace, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_docs_ns_group
                     ON documents (namespace, group_name);
+                CREATE INDEX IF NOT EXISTS idx_docs_dreaming
+                    ON documents (namespace, dreaming_status);
 
                 CREATE TABLE IF NOT EXISTS chunks (
                     id TEXT PRIMARY KEY,
@@ -181,6 +181,84 @@ class SQLiteStore:
                     ON memories (namespace, status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_memories_supersede_slot
                     ON memories (namespace, status, subject, predicate);
+
+                CREATE TABLE IF NOT EXISTS connectors (
+                    id TEXT PRIMARY KEY,
+                    namespace TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    account TEXT,
+                    access_token TEXT,
+                    verification_token TEXT,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    syncing INTEGER NOT NULL DEFAULT 0,
+                    last_synced_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_connectors_ns
+                    ON connectors (namespace, provider);
+
+                CREATE TABLE IF NOT EXISTS connector_sync_runs (
+                    id TEXT PRIMARY KEY,
+                    connector_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    trigger_type TEXT NOT NULL DEFAULT 'manual',
+                    status TEXT NOT NULL DEFAULT 'done',
+                    documents_synced INTEGER NOT NULL DEFAULT 0,
+                    documents_deleted INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sync_runs_connector
+                    ON connector_sync_runs (connector_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    connector_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    entity_id TEXT,
+                    received_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS entities (
+                    id TEXT PRIMARY KEY,
+                    namespace TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    entity_type TEXT NOT NULL DEFAULT 'concept',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    mention_count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (namespace, canonical_name)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_entities_ns
+                    ON entities (namespace, canonical_name);
+
+                CREATE TABLE IF NOT EXISTS entity_relations (
+                    id TEXT PRIMARY KEY,
+                    namespace TEXT NOT NULL,
+                    source_entity TEXT NOT NULL,
+                    relation TEXT NOT NULL,
+                    target_entity TEXT NOT NULL,
+                    memory_id TEXT,
+                    document_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    valid_from TEXT NOT NULL,
+                    valid_until TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_relations_src
+                    ON entity_relations (namespace, source_entity, status);
+                CREATE INDEX IF NOT EXISTS idx_relations_dst
+                    ON entity_relations (namespace, target_entity, status);
                 """
             )
 

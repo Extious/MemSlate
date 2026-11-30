@@ -10,6 +10,7 @@ from typing import Any
 
 from memslate import __version__
 from memslate.config import MemSlateConfig
+from memslate.connectors import ConnectorManager
 from memslate.engine import MemSlateEngine, MemSlateError
 
 
@@ -44,6 +45,12 @@ class MemSlateRouter:
 
     def __init__(self, engine: MemSlateEngine) -> None:
         self.engine = engine
+        if not hasattr(self.engine, "connectors"):
+            self.engine.connectors = ConnectorManager(self.engine)  # type: ignore[attr-defined]
+
+    @property
+    def connectors(self) -> ConnectorManager:
+        return self.engine.connectors  # type: ignore[attr-defined]
 
     def dispatch(
         self,
@@ -55,9 +62,10 @@ class MemSlateRouter:
         parsed = urllib.parse.urlsplit(raw_path)
         path = parsed.path.rstrip("/") or "/"
         query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        segments = [urllib.parse.unquote(s) for s in path.strip("/").split("/") if s]
 
         # Public health check is always unauthenticated
-        if method == "GET" and path == "/health":
+        if method.upper() == "GET" and path == "/health":
             return 200, {
                 "status": "ok",
                 "engine": "memslate",
@@ -65,7 +73,26 @@ class MemSlateRouter:
                 "fts5": self.engine.store.has_fts5,
             }
 
-        # Enforce optional Bearer token authentication
+        # Notion signed webhook ingress authenticates via HMAC-SHA256 X-Notion-Signature
+        if method.upper() == "POST":
+            if len(segments) == 3 and segments[:2] == ["webhooks", "notion"]:
+                try:
+                    return self.connectors.handle_notion_webhook(segments[2], headers, raw_body)
+                except MemSlateError as exc:
+                    return exc.status_code, {"error": exc.message, "code": exc.code}
+                except json.JSONDecodeError:
+                    return 400, {"error": "Invalid JSON webhook body", "code": "invalid_json"}
+            if len(segments) == 5 and segments[0] == "ns" and segments[2] == "connectors" and segments[4] == "webhook":
+                try:
+                    return self.connectors.handle_notion_webhook(
+                        segments[3], headers, raw_body, namespace=segments[1]
+                    )
+                except MemSlateError as exc:
+                    return exc.status_code, {"error": exc.message, "code": exc.code}
+                except json.JSONDecodeError:
+                    return 400, {"error": "Invalid JSON webhook body", "code": "invalid_json"}
+
+        # Enforce optional Bearer token authentication for API calls
         expected_key = self.engine.config.api_key
         if expected_key:
             auth_header = headers.get("authorization") or headers.get("Authorization") or ""
@@ -75,7 +102,7 @@ class MemSlateRouter:
                 return 401, {"error": "Unauthorized", "code": "unauthorized"}
 
         try:
-            return self._route(method.upper(), path, parsed.query, query_params, headers, raw_body)
+            return self._route(method.upper(), path, segments, parsed.query, query_params, headers, raw_body)
         except MemSlateError as exc:
             return exc.status_code, {"error": exc.message, "code": exc.code}
         except json.JSONDecodeError:
@@ -93,24 +120,32 @@ class MemSlateRouter:
         self,
         method: str,
         path: str,
+        segments: list[str],
         raw_query: str,
         query_params: dict[str, list[str]],
         headers: dict[str, str],
         raw_body: bytes,
     ) -> tuple[int, dict[str, Any]]:
-        segments = [urllib.parse.unquote(s) for s in path.strip("/").split("/") if s]
-
         # --------------------------------------------------------------
-        # v5 Organization & Namespace Routes
+        # v5 Organization, Global Connectors & Namespace Routes
         # --------------------------------------------------------------
         if segments in (["namespaces"], ["ns"]) and method == "GET":
             return 200, self.engine.list_namespaces()
+
+        if segments == ["connectors"] and method == "GET":
+            return 200, self.connectors.list_connectors()
 
         if segments == ["organization", "settings"] or segments == ["v3", "settings"]:
             if method == "GET":
                 return 200, self.engine.get_org_settings()
             if method == "PATCH":
                 return 200, self.engine.update_org_settings(self._json_body(raw_body))
+
+        # Custom hooks registered by Graph / MCP extensions
+        if hasattr(self, "_extension_route"):
+            ext_res = self._extension_route(method, path, segments, raw_query, query_params, headers, raw_body)  # type: ignore[attr-defined]
+            if ext_res is not None:
+                return ext_res
 
         if len(segments) >= 2 and segments[0] == "ns":
             ns = segments[1]
@@ -125,6 +160,37 @@ class MemSlateRouter:
                 if method == "DELETE" and tail == []:
                     body = self._json_body(raw_body)
                     return 200, self.engine.delete_namespace(ns, move_to=body.get("moveTo"))
+
+            # /ns/{namespace}/connectors*
+            if tail == ["connectors"]:
+                if method == "POST":
+                    return 200, self.connectors.create_connector(ns, self._json_body(raw_body))
+                if method == "GET":
+                    return 200, self.connectors.list_connectors(ns)
+
+            if len(tail) == 2 and tail[0] == "connectors":
+                conn_id = tail[1]
+                if method == "GET":
+                    inc_raw = query_params.get("include", [])
+                    includes: list[str] = []
+                    for item in inc_raw:
+                        includes.extend([p.strip() for p in item.split(",") if p.strip()])
+                    return 200, self.connectors.get_connector(ns, conn_id, include=includes)
+                if method == "PATCH":
+                    return 200, self.connectors.update_connector(ns, conn_id, self._json_body(raw_body))
+                if method == "DELETE":
+                    body = self._json_body(raw_body)
+                    del_docs = bool(body.get("deleteDocuments", True))
+                    return 200, self.connectors.delete_connector(ns, conn_id, delete_documents=del_docs)
+
+            if len(tail) == 3 and tail[0] == "connectors" and tail[2] == "sync" and method == "POST":
+                body = self._json_body(raw_body)
+                return 200, self.connectors.sync_connector(
+                    ns,
+                    tail[1],
+                    trigger_type="manual",
+                    target_page_ids=body.get("pageIds"),
+                )
 
             # /ns/{namespace}/document
             if tail == ["document"]:
@@ -177,7 +243,7 @@ class MemSlateRouter:
                 doc_id = tail[1]
                 if method == "GET":
                     inc_raw = query_params.get("include", [])
-                    includes: list[str] = []
+                    includes = []
                     for item in inc_raw:
                         includes.extend([p.strip() for p in item.split(",") if p.strip()])
                     return 200, self.engine.get_document(ns, doc_id, include=includes)
@@ -367,7 +433,10 @@ def create_http_server(
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Supermemory-Api-Key, X-Memslate-Api-Key")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-Supermemory-Api-Key, X-Memslate-Api-Key, X-Notion-Signature",
+            )
 
         def do_GET(self) -> None:  # noqa: N802
             self._handle()

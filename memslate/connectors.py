@@ -1,24 +1,33 @@
-"""Real-time Notion connector & webhook synchronization manager for MemSlate."""
+"""Industrial Notion connector: OAuth 2.0 flow, Database pagination, 429 backoff, watermarking & signed webhooks."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
+import random
+import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from memslate.engine import MemSlateEngine, MemSlateError
+if TYPE_CHECKING:
+    from memslate.engine import MemSlateEngine
 
-USER_AGENT = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-)
+try:
+    import httpx
+
+    HAS_HTTPX = True
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore[assignment]
+    HAS_HTTPX = False
+
 NOTION_API_VERSION = "2022-06-28"
 
 
@@ -42,7 +51,6 @@ def verify_notion_signature(raw_body: bytes, signature_header: str | None, verif
 
 
 def extract_rich_text(rich_text_list: list[dict[str, Any]]) -> str:
-    """Flatten Notion rich_text array into plain/Markdown text."""
     parts: list[str] = []
     for item in rich_text_list or []:
         text = item.get("plain_text")
@@ -63,7 +71,6 @@ def extract_rich_text(rich_text_list: list[dict[str, Any]]) -> str:
 
 
 def extract_page_title(page_obj: dict[str, Any]) -> str:
-    """Extract title property from a Notion Page or Database object."""
     if isinstance(page_obj.get("title"), list):
         db_title = extract_rich_text(page_obj["title"]).strip()
         if db_title:
@@ -79,7 +86,6 @@ def extract_page_title(page_obj: dict[str, Any]) -> str:
 
 
 def format_page_properties(page_obj: dict[str, Any]) -> list[str]:
-    """Extract non-title Notion database row properties as structured key-value lines."""
     lines: list[str] = []
     props = page_obj.get("properties") or {}
     for name, prop in props.items():
@@ -106,13 +112,14 @@ def format_page_properties(page_obj: dict[str, Any]) -> list[str]:
             start = prop["date"].get("start") or ""
             end = prop["date"].get("end")
             val_str = f"{start} -> {end}" if end else start
+        elif ptype == "people" and isinstance(prop.get("people"), list):
+            val_str = ", ".join(str(p.get("name") or p.get("id", "")) for p in prop["people"])
         if val_str.strip():
             lines.append(f"- {name}: {val_str.strip()}")
     return lines
 
 
 def render_block_to_markdown(block: dict[str, Any], indent: int = 0) -> str:
-    """Convert a single Notion block (and any pre-fetched `_children`) into clean Markdown."""
     btype = str(block.get("type") or "")
     data = block.get(btype) if isinstance(block.get(btype), dict) else {}
     prefix = "  " * indent
@@ -153,8 +160,6 @@ def render_block_to_markdown(block: dict[str, Any], indent: int = 0) -> str:
 
 
 class NotionTransport(Protocol):
-    """Protocol for Notion REST API transport (allows mock injection in unit tests)."""
-
     def request(
         self,
         method: str,
@@ -164,11 +169,27 @@ class NotionTransport(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class UrllibNotionTransport:
-    """Default Notion REST API client over Python's standard `urllib.request`."""
+class ResilientNotionTransport:
+    """
+    Production Notion HTTP client with connection pooling, `429 Retry-After` header parsing,
+    and jittered exponential backoff for `429` and transient `5xx` errors.
+    """
 
-    def __init__(self, base_url: str = "https://api.notion.com/v1") -> None:
+    def __init__(
+        self,
+        base_url: str = "https://api.notion.com/v1",
+        max_retries: int = 5,
+        sleep_fn: Any = time.sleep,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.max_retries = max(1, int(max_retries))
+        self._sleep = sleep_fn
+        self._client = httpx.Client(timeout=30.0) if HAS_HTTPX else None
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def request(
         self,
@@ -177,58 +198,126 @@ class UrllibNotionTransport:
         access_token: str,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
         url = f"{self.base_url}/{path.lstrip('/')}"
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Notion-Version": NOTION_API_VERSION,
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
         }
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            detail = err.read().decode("utf-8", errors="replace")
-            raise MemSlateError(
-                f"Notion API error ({err.code}): {detail[:300]}",
-                status_code=502 if err.code >= 500 else 400,
-                code="notion_api_error",
-            ) from err
+
+        for attempt in range(self.max_retries):
+            if self._client is not None:
+                resp = self._client.request(method.upper(), url, json=body, headers=headers)
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    if attempt == self.max_retries - 1:
+                        raise MemSlateError(
+                            f"Notion API exhausted retries ({resp.status_code}): {resp.text[:250]}",
+                            status_code=502,
+                            code="notion_rate_limited" if resp.status_code == 429 else "notion_upstream_error",
+                        )
+                    retry_hdr = resp.headers.get("Retry-After")
+                    wait_s = float(retry_hdr) if retry_hdr else (0.5 * (2 ** attempt) + random.uniform(0.0, 0.2))
+                    self._sleep(min(30.0, wait_s))
+                    continue
+                if resp.status_code >= 400:
+                    raise MemSlateError(
+                        f"Notion API error ({resp.status_code}): {resp.text[:250]}",
+                        status_code=400,
+                        code="notion_api_error",
+                    )
+                return resp.json()
+
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+            try:
+                with urllib.request.urlopen(req, timeout=30) as u_resp:
+                    return json.loads(u_resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                if (err.code == 429 or err.code >= 500) and attempt < self.max_retries - 1:
+                    retry_hdr = err.headers.get("Retry-After") if err.headers else None
+                    wait_s = float(retry_hdr) if retry_hdr else (0.5 * (2 ** attempt))
+                    self._sleep(min(30.0, wait_s))
+                    continue
+                detail = err.read().decode("utf-8", errors="replace")
+                raise MemSlateError(f"Notion API error ({err.code}): {detail[:250]}", status_code=400) from err
+
+        return {}
+
+    def exchange_oauth_code(
+        self,
+        client_id: str,
+        client_secret: str,
+        code: str,
+        redirect_uri: str,
+    ) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
+        url = f"{self.base_url}/oauth/token"
+        basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+        headers = {
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/json",
+            "Notion-Version": NOTION_API_VERSION,
+        }
+        payload = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri}
+        if self._client is not None:
+            resp = self._client.post(url, json=payload, headers=headers)
+            if resp.status_code >= 400:
+                raise MemSlateError(f"Notion OAuth exchange failed ({resp.status_code}): {resp.text[:250]}", 400)
+            return resp.json()
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as u_resp:
+            return json.loads(u_resp.read().decode("utf-8"))
 
 
 class ConnectorManager:
-    """Manages Notion connectors, manual/scheduled syncs, and real-time signed webhooks."""
+    """Manages Notion OAuth & token connectors, Database/Page incremental sync, and signed webhooks."""
 
     def __init__(
         self,
-        engine: MemSlateEngine,
+        engine: "MemSlateEngine",
         notion_transport: NotionTransport | None = None,
     ) -> None:
         self.engine = engine
         self.store = engine.store
-        self.transport: NotionTransport = notion_transport or UrllibNotionTransport()
+        self.transport: Any = notion_transport or ResilientNotionTransport()
         self._sync_lock = threading.Lock()
 
+        if hasattr(self.engine, "jobs"):
+            self.engine.jobs.register_handler("notion_sync", self._handle_queued_sync)
+
+    def _handle_queued_sync(self, namespace: str, payload: dict[str, Any]) -> None:
+        self.sync_connector(
+            namespace,
+            connector_id=str(payload["connectorId"]),
+            trigger_type=str(payload.get("triggerType") or "webhook"),
+            target_page_ids=payload.get("targetPageIds"),
+            force_full=bool(payload.get("forceFull", False)),
+        )
+
     # ------------------------------------------------------------------
-    # CRUD Operations (/ns/{namespace}/connectors)
+    # CRUD & OAuth 2.0 Authorization Flow
     # ------------------------------------------------------------------
     def create_connector(self, namespace: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
         ns = self.engine.ensure_namespace(namespace)
         provider = str(payload.get("provider") or "notion").lower()
         if provider != "notion":
-            raise MemSlateError(f"Unsupported connector provider '{provider}'. Currently supported: 'notion'", 400)
+            raise MemSlateError(f"Unsupported connector provider '{provider}'. Supported: 'notion'", 400)
 
-        access_token = str(payload.get("accessToken") or "").strip()
+        access_token = str(payload.get("accessToken") or "").strip() or None
         verification_token = str(payload.get("verificationToken") or "").strip() or None
         account = str(payload.get("account") or "Notion Workspace").strip()
         config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
-        for extra_key in ("pageIds", "databaseIds", "documentLimit", "taskType", "group"):
+        for extra_key in ("pageIds", "databaseIds", "documentLimit", "taskType", "group", "redirectUri"):
             if extra_key in payload and extra_key not in config:
                 config[extra_key] = payload[extra_key]
 
         status = "active" if access_token else "pending_authorization"
+        oauth_state = None if access_token else f"nst_{secrets.token_urlsafe(18)}"
         conn_id = str(payload.get("id") or f"conn_{uuid.uuid4().hex[:16]}")
         ts = _utc_iso()
 
@@ -236,8 +325,8 @@ class ConnectorManager:
             """
             INSERT INTO connectors (
                 id, namespace, provider, account, access_token, verification_token,
-                config_json, status, syncing, last_synced_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                oauth_state, cursor_watermark, config_json, status, syncing, last_synced_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL, ?, ?)
             """,
             (
                 conn_id,
@@ -246,6 +335,7 @@ class ConnectorManager:
                 account,
                 access_token,
                 verification_token,
+                oauth_state,
                 json.dumps(config),
                 status,
                 ts,
@@ -255,10 +345,57 @@ class ConnectorManager:
         self.store.commit()
 
         result = self.get_connector(ns, conn_id)
+        if not access_token:
+            client_id = payload.get("clientId") or self.engine.config.notion_client_id
+            redirect_uri = config.get("redirectUri") or self.engine.config.notion_redirect_uri
+            if client_id and redirect_uri:
+                q = urllib.parse.urlencode(
+                    {
+                        "client_id": client_id,
+                        "response_type": "code",
+                        "owner": "user",
+                        "redirect_uri": redirect_uri,
+                        "state": oauth_state,
+                    }
+                )
+                result["authorization"] = {
+                    "url": f"https://api.notion.com/v1/oauth/authorize?{q}",
+                    "state": oauth_state,
+                }
+
         if payload.get("syncImmediately") and access_token:
-            sync_res = self.sync_connector(ns, conn_id, trigger_type="initial")
-            result["initialSync"] = sync_res
+            result["initialSync"] = self.sync_connector(ns, conn_id, trigger_type="initial")
         return result
+
+    def complete_oauth_callback(self, code: str, state: str) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
+        row = self.store.execute("SELECT * FROM connectors WHERE oauth_state = ?", (state,)).fetchone()
+        if row is None:
+            raise MemSlateError("Invalid or expired OAuth state parameter", status_code=400, code="invalid_oauth_state")
+
+        cfg = json.loads(row["config_json"] or "{}")
+        client_id = self.engine.config.notion_client_id
+        client_secret = self.engine.config.notion_client_secret
+        redirect_uri = cfg.get("redirectUri") or self.engine.config.notion_redirect_uri
+        if not (client_id and client_secret and redirect_uri):
+            raise MemSlateError("Notion OAuth credentials are not configured on server", status_code=400)
+
+        token_data = self.transport.exchange_oauth_code(client_id, client_secret, code, redirect_uri)
+        access_token = str(token_data.get("access_token") or "")
+        workspace_name = str(token_data.get("workspace_name") or row["account"])
+        ts = _utc_iso()
+
+        self.store.execute(
+            """
+            UPDATE connectors
+            SET access_token = ?, account = ?, oauth_state = NULL, status = 'active', updated_at = ?
+            WHERE id = ?
+            """,
+            (access_token, workspace_name, ts, row["id"]),
+        )
+        self.store.commit()
+        return self.get_connector(str(row["namespace"]), str(row["id"]))
 
     def list_connectors(self, namespace: str | None = None) -> dict[str, Any]:
         if namespace is not None:
@@ -271,7 +408,6 @@ class ConnectorManager:
             rows = self.store.execute(
                 "SELECT * FROM connectors WHERE status != 'pending_authorization' ORDER BY created_at DESC"
             ).fetchall()
-
         items = [self._format_connector_row(r, include_syncs=False) for r in rows]
         return {"connectors": items, "count": len(items)}
 
@@ -281,6 +417,8 @@ class ConnectorManager:
         connector_id: str,
         include: list[str] | None = None,
     ) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
         ns = self.engine.validate_namespace(namespace)
         row = self.store.execute(
             "SELECT * FROM connectors WHERE namespace = ? AND id = ?",
@@ -292,6 +430,8 @@ class ConnectorManager:
         return self._format_connector_row(row, include_syncs=("syncs" in inc))
 
     def update_connector(self, namespace: str, connector_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
         ns = self.engine.validate_namespace(namespace)
         row = self.store.execute(
             "SELECT * FROM connectors WHERE namespace = ? AND id = ?",
@@ -327,6 +467,8 @@ class ConnectorManager:
         connector_id: str,
         delete_documents: bool = True,
     ) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
         ns = self.engine.validate_namespace(namespace)
         row = self.store.execute(
             "SELECT id FROM connectors WHERE namespace = ? AND id = ?",
@@ -341,14 +483,13 @@ class ConnectorManager:
                 "SELECT id, metadata_json FROM documents WHERE namespace = ?",
                 (ns,),
             ).fetchall()
-            target_ids = []
-            for dr in doc_rows:
-                meta = json.loads(dr["metadata_json"] or "{}")
-                if meta.get("connectorId") == connector_id:
-                    target_ids.append(str(dr["id"]))
+            target_ids = [
+                str(dr["id"])
+                for dr in doc_rows
+                if json.loads(dr["metadata_json"] or "{}").get("connectorId") == connector_id
+            ]
             if target_ids:
-                del_res = self.engine.delete_documents(ns, target_ids, force=True)
-                removed_docs = del_res["count"]
+                removed_docs = self.engine.delete_documents(ns, target_ids, force=True)["count"]
 
         self.store.execute("DELETE FROM webhook_events WHERE connector_id = ?", (connector_id,))
         self.store.execute("DELETE FROM connector_sync_runs WHERE connector_id = ?", (connector_id,))
@@ -357,7 +498,7 @@ class ConnectorManager:
         return {"deleted": True, "id": connector_id, "deletedDocuments": removed_docs}
 
     # ------------------------------------------------------------------
-    # Full / Incremental Notion Pull Sync
+    # Pages + Databases Paginated Sync with Incremental Watermarking
     # ------------------------------------------------------------------
     def sync_connector(
         self,
@@ -365,7 +506,10 @@ class ConnectorManager:
         connector_id: str,
         trigger_type: str = "manual",
         target_page_ids: list[str] | None = None,
+        force_full: bool = False,
     ) -> dict[str, Any]:
+        from memslate.engine import MemSlateError
+
         ns = self.engine.validate_namespace(namespace)
         with self._sync_lock:
             row = self.store.execute(
@@ -392,43 +536,25 @@ class ConnectorManager:
         self.store.execute(
             """
             INSERT INTO connector_sync_runs
-            (id, connector_id, namespace, trigger_type, status, documents_synced, documents_deleted, started_at)
-            VALUES (?, ?, ?, ?, 'running', 0, 0, ?)
+            (id, connector_id, namespace, trigger_type, status, documents_synced, documents_skipped, documents_deleted, started_at)
+            VALUES (?, ?, ?, ?, 'running', 0, 0, 0, ?)
             """,
             (run_id, connector_id, ns, trigger_type, started_at),
         )
         self.store.commit()
 
         cfg = json.loads(row["config_json"] or "{}")
-        doc_limit = int(cfg.get("documentLimit", 200))
+        doc_limit = int(cfg.get("documentLimit", 500))
         task_type = str(cfg.get("taskType") or "memory")
         group_name = cfg.get("group")
         synced_count = 0
+        skipped_count = 0
         deleted_count = 0
         err_msg: str | None = None
+        newest_watermark = str(row["cursor_watermark"] or "")
 
         try:
-            pages_to_sync: list[dict[str, Any]] = []
-            explicit_ids = target_page_ids or cfg.get("pageIds")
-            if explicit_ids and isinstance(explicit_ids, list):
-                for pid in explicit_ids[:doc_limit]:
-                    page_obj = self.transport.request("GET", f"/pages/{pid}", access_token)
-                    pages_to_sync.append(page_obj)
-            else:
-                cursor: str | None = None
-                while len(pages_to_sync) < doc_limit:
-                    search_body: dict[str, Any] = {
-                        "filter": {"value": "page", "property": "object"},
-                        "page_size": min(100, doc_limit - len(pages_to_sync)),
-                    }
-                    if cursor:
-                        search_body["start_cursor"] = cursor
-                    search_res = self.transport.request("POST", "/search", access_token, search_body)
-                    results = search_res.get("results") or []
-                    pages_to_sync.extend(results)
-                    if not search_res.get("has_more") or not search_res.get("next_cursor"):
-                        break
-                    cursor = str(search_res["next_cursor"])
+            pages_to_sync = self._collect_notion_pages(access_token, cfg, target_page_ids, doc_limit)
 
             for page_obj in pages_to_sync[:doc_limit]:
                 raw_pid = str(page_obj.get("id") or "").replace("-", "")
@@ -436,29 +562,37 @@ class ConnectorManager:
                     continue
                 doc_id = f"notion_{raw_pid}"
                 if page_obj.get("archived") or page_obj.get("in_trash"):
-                    del_out = self.engine.delete_documents(ns, [doc_id], force=True)
-                    deleted_count += del_out["count"]
+                    deleted_count += self.engine.delete_documents(ns, [doc_id], force=True)["count"]
                     continue
+
+                last_edited = str(page_obj.get("last_edited_time") or "")
+                if last_edited > newest_watermark:
+                    newest_watermark = last_edited
+
+                existing_doc = self.store.execute(
+                    "SELECT id, metadata_json FROM documents WHERE namespace = ? AND id = ?",
+                    (ns, doc_id),
+                ).fetchone()
+
+                # Incremental watermarking: skip unchanged pages unless force_full or explicit webhook target
+                if existing_doc is not None and not force_full and not target_page_ids and last_edited:
+                    prev_meta = json.loads(existing_doc["metadata_json"] or "{}")
+                    if prev_meta.get("lastEditedTime") == last_edited:
+                        skipped_count += 1
+                        continue
 
                 markdown_body = self._fetch_page_markdown(page_obj, access_token)
                 if not markdown_body.strip():
                     continue
                 title = extract_page_title(page_obj)
-                last_edited = page_obj.get("last_edited_time")
-                page_url = page_obj.get("url")
-
                 meta = {
                     "source": "notion",
                     "connectorId": connector_id,
                     "notionPageId": page_obj.get("id"),
                     "title": title,
-                    "url": page_url,
+                    "url": page_obj.get("url"),
                     "lastEditedTime": last_edited,
                 }
-                existing_doc = self.store.execute(
-                    "SELECT id FROM documents WHERE namespace = ? AND id = ?",
-                    (ns, doc_id),
-                ).fetchone()
                 if existing_doc is not None:
                     self.engine.update_document(
                         ns,
@@ -486,6 +620,8 @@ class ConnectorManager:
                     )
                 synced_count += 1
         except Exception as exc:
+            from memslate.engine import MemSlateError
+
             err_msg = exc.message if isinstance(exc, MemSlateError) else str(exc)
             raise
         finally:
@@ -494,18 +630,21 @@ class ConnectorManager:
             self.store.execute(
                 """
                 UPDATE connector_sync_runs
-                SET status = ?, documents_synced = ?, documents_deleted = ?, error = ?, finished_at = ?
+                SET status = ?, documents_synced = ?, documents_skipped = ?, documents_deleted = ?, error = ?, finished_at = ?
                 WHERE id = ?
                 """,
-                (run_status, synced_count, deleted_count, err_msg, finished_at, run_id),
+                (run_status, synced_count, skipped_count, deleted_count, err_msg, finished_at, run_id),
             )
             self.store.execute(
                 """
                 UPDATE connectors
-                SET syncing = 0, last_synced_at = CASE WHEN ? = 'done' THEN ? ELSE last_synced_at END, updated_at = ?
+                SET syncing = 0,
+                    cursor_watermark = CASE WHEN ? = 'done' AND ? != '' THEN ? ELSE cursor_watermark END,
+                    last_synced_at = CASE WHEN ? = 'done' THEN ? ELSE last_synced_at END,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (run_status, finished_at, finished_at, connector_id),
+                (run_status, newest_watermark, newest_watermark, run_status, finished_at, finished_at, connector_id),
             )
             self.store.commit()
 
@@ -514,10 +653,87 @@ class ConnectorManager:
             "connectorId": connector_id,
             "status": "done",
             "documentsSynced": synced_count,
+            "documentsSkipped": skipped_count,
             "documentsDeleted": deleted_count,
             "startedAt": started_at,
             "finishedAt": finished_at,
         }
+
+    def _collect_notion_pages(
+        self,
+        access_token: str,
+        cfg: dict[str, Any],
+        target_page_ids: list[str] | None,
+        doc_limit: int,
+    ) -> list[dict[str, Any]]:
+        seen_ids: set[str] = set()
+        pages: list[dict[str, Any]] = []
+
+        def _add_page(p: dict[str, Any]) -> None:
+            pid = str(p.get("id") or "")
+            if pid and pid not in seen_ids:
+                seen_ids.add(pid)
+                pages.append(p)
+
+        if target_page_ids:
+            for pid in target_page_ids[:doc_limit]:
+                _add_page(self.transport.request("GET", f"/pages/{pid}", access_token))
+            return pages
+
+        if isinstance(cfg.get("pageIds"), list) and cfg["pageIds"]:
+            for pid in cfg["pageIds"][:doc_limit]:
+                _add_page(self.transport.request("GET", f"/pages/{pid}", access_token))
+
+        if isinstance(cfg.get("databaseIds"), list) and cfg["databaseIds"]:
+            for db_id in cfg["databaseIds"]:
+                for row_page in self._query_database_pages(str(db_id), access_token, doc_limit - len(pages)):
+                    _add_page(row_page)
+
+        if pages:
+            return pages
+
+        # Workspace-wide discovery: search pages AND databases
+        cursor: str | None = None
+        while len(pages) < doc_limit:
+            body: dict[str, Any] = {
+                "page_size": min(100, doc_limit - len(pages)),
+                "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+            }
+            if cursor:
+                body["start_cursor"] = cursor
+            res = self.transport.request("POST", "/search", access_token, body)
+            for item in res.get("results") or []:
+                obj_type = item.get("object")
+                if obj_type == "page":
+                    _add_page(item)
+                elif obj_type == "database" and item.get("id"):
+                    for db_row in self._query_database_pages(
+                        str(item["id"]), access_token, doc_limit - len(pages)
+                    ):
+                        _add_page(db_row)
+                if len(pages) >= doc_limit:
+                    break
+            if not res.get("has_more") or not res.get("next_cursor"):
+                break
+            cursor = str(res["next_cursor"])
+
+        return pages
+
+    def _query_database_pages(self, database_id: str, access_token: str, limit: int) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        rows: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while len(rows) < limit:
+            q_body: dict[str, Any] = {"page_size": min(100, limit - len(rows))}
+            if cursor:
+                q_body["start_cursor"] = cursor
+            res = self.transport.request("POST", f"/databases/{database_id}/query", access_token, q_body)
+            rows.extend(res.get("results") or [])
+            if not res.get("has_more") or not res.get("next_cursor"):
+                break
+            cursor = str(res["next_cursor"])
+        return rows
 
     def _fetch_page_markdown(self, page_obj: dict[str, Any], access_token: str, max_depth: int = 3) -> str:
         page_id = str(page_obj.get("id") or "")
@@ -562,7 +778,7 @@ class ConnectorManager:
         return blocks
 
     # ------------------------------------------------------------------
-    # Real-Time Notion Webhook Handler
+    # Signed Real-Time Notion Webhook Handler (Sync or Durable Queue)
     # ------------------------------------------------------------------
     def handle_notion_webhook(
         self,
@@ -570,7 +786,10 @@ class ConnectorManager:
         headers: dict[str, str],
         raw_body: bytes,
         namespace: str | None = None,
+        async_enqueue: bool = False,
     ) -> tuple[int, dict[str, Any]]:
+        from memslate.engine import MemSlateError
+
         if namespace:
             ns = self.engine.validate_namespace(namespace)
             row = self.store.execute(
@@ -588,7 +807,6 @@ class ConnectorManager:
         if not isinstance(payload, dict):
             raise MemSlateError("Webhook payload must be a JSON object", status_code=400)
 
-        # 1. One-time Notion subscription verification handshake
         if "verification_token" in payload and "type" not in payload:
             v_token = str(payload["verification_token"]).strip()
             if not v_token:
@@ -606,23 +824,20 @@ class ConnectorManager:
                 "verificationTokenStored": True,
             }
 
-        # 2. Validate X-Notion-Signature for recurring event deliveries
         stored_vtoken = row["verification_token"]
         if not stored_vtoken:
             return 503, {
-                "error": "Connector verification_token is not configured yet; complete Notion verification first",
+                "error": "Connector verification_token is not configured yet",
                 "code": "verification_pending",
             }
 
-        sig_header = (
-            headers.get("X-Notion-Signature")
-            or headers.get("x-notion-signature")
-            or next((v for k, v in headers.items() if k.lower() == "x-notion-signature"), None)
+        sig_header = next(
+            (v for k, v in headers.items() if k.lower() == "x-notion-signature"),
+            None,
         )
         if not verify_notion_signature(raw_body, sig_header, str(stored_vtoken)):
             return 401, {"error": "Invalid X-Notion-Signature", "code": "invalid_signature"}
 
-        # 3. Idempotent event deduplication
         event_id = str(payload.get("id") or f"evt_{hashlib.sha256(raw_body).hexdigest()[:20]}")
         dup = self.store.execute("SELECT event_id FROM webhook_events WHERE event_id = ?", (event_id,)).fetchone()
         if dup is not None:
@@ -641,18 +856,7 @@ class ConnectorManager:
         )
         self.store.commit()
 
-        # 4. Real-time incremental action
         delete_events = {"page.deleted", "page.moved_to_trash", "data_source.deleted"}
-        upsert_events = {
-            "page.created",
-            "page.content_updated",
-            "page.properties_updated",
-            "page.restored",
-            "page.unlocked",
-            "comment.created",
-            "data_source.content_updated",
-        }
-
         if event_type in delete_events and entity_id:
             clean_id = entity_id.replace("-", "")
             del_res = self.engine.delete_documents(ns, [f"notion_{clean_id}"], force=True)
@@ -663,38 +867,42 @@ class ConnectorManager:
                 "deletedDocuments": del_res["count"],
             }
 
-        if (event_type in upsert_events or event_type.startswith("page.")) and entity_id and entity_type in ("page", "comment"):
+        if entity_id and entity_type in ("page", "comment", "database"):
             target_page_id = str(data_obj.get("parent", {}).get("id") if entity_type == "comment" else entity_id)
+            if async_enqueue and hasattr(self.engine, "jobs"):
+                job_id = self.engine.jobs.enqueue(
+                    ns,
+                    "notion_sync",
+                    {
+                        "connectorId": connector_id,
+                        "triggerType": f"webhook:{event_type}",
+                        "targetPageIds": [target_page_id] if entity_type != "database" else None,
+                    },
+                    target_id=connector_id,
+                )
+                return 200, {"acknowledged": True, "eventId": event_id, "action": "queued", "jobId": job_id}
+
             sync_out = self.sync_connector(
                 ns,
                 connector_id,
                 trigger_type=f"webhook:{event_type}",
-                target_page_ids=[target_page_id],
+                target_page_ids=[target_page_id] if entity_type != "database" else None,
             )
-            return 200, {
-                "acknowledged": True,
-                "eventId": event_id,
-                "action": "synced",
-                "sync": sync_out,
-            }
+            return 200, {"acknowledged": True, "eventId": event_id, "action": "synced", "sync": sync_out}
 
         return 200, {"acknowledged": True, "eventId": event_id, "action": "ignored", "eventType": event_type}
 
     def _format_connector_row(self, row: Any, include_syncs: bool = False) -> dict[str, Any]:
         conn_id = str(row["id"])
         ns = str(row["namespace"])
-
         doc_rows = self.store.execute("SELECT metadata_json FROM documents WHERE namespace = ?", (ns,)).fetchall()
         doc_count = sum(
             1 for r in doc_rows if json.loads(r["metadata_json"] or "{}").get("connectorId") == conn_id
         )
-
         latest_run_row = self.store.execute(
             "SELECT * FROM connector_sync_runs WHERE connector_id = ? ORDER BY started_at DESC LIMIT 1",
             (conn_id,),
         ).fetchone()
-        latest_run = self._format_run_row(latest_run_row) if latest_run_row else None
-
         out: dict[str, Any] = {
             "id": conn_id,
             "namespace": ns,
@@ -702,6 +910,7 @@ class ConnectorManager:
             "account": row["account"],
             "config": json.loads(row["config_json"] or "{}"),
             "documentCount": doc_count,
+            "cursorWatermark": row["cursor_watermark"],
             "hasAccessToken": bool(row["access_token"]),
             "hasVerificationToken": bool(row["verification_token"]),
             "verificationToken": row["verification_token"],
@@ -710,7 +919,7 @@ class ConnectorManager:
                 "status": "syncing" if int(row["syncing"]) == 1 else row["status"],
                 "lastSyncedAt": row["last_synced_at"],
             },
-            "latestRun": latest_run,
+            "latestRun": self._format_run_row(latest_run_row) if latest_run_row else None,
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
@@ -728,6 +937,7 @@ class ConnectorManager:
             "id": row["id"],
             "triggerType": row["trigger_type"],
             "documentsSynced": int(row["documents_synced"]),
+            "documentsSkipped": int(row["documents_skipped"]),
             "documentsDeleted": int(row["documents_deleted"]),
             "error": row["error"],
             "system": {"status": row["status"]},

@@ -19,6 +19,7 @@ class MemSlateEngineTests(unittest.TestCase):
         self.cfg = MemSlateConfig(
             db_path=Path(self.tmpdir.name) / "test.db",
             api_key="secret-test-key",
+            embedding_provider="local_hash",
         )
         self.engine = MemSlateEngine(self.cfg)
 

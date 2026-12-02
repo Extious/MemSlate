@@ -1,4 +1,4 @@
-"""Multi-hop entity-relationship knowledge graph & background dynamic dreaming worker."""
+"""Alias-aware bi-temporal entity graph & weighted modularity/label-propagation community detection."""
 
 from __future__ import annotations
 
@@ -15,14 +15,10 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from memslate.embeddings import cosine_similarity, pack_vector, unpack_vector
+from memslate.reconciler import BUILTIN_ENTITY_ALIASES
 
 if TYPE_CHECKING:
     from memslate.engine import MemSlateEngine
-
-USER_AGENT = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-)
 
 FUNCTIONAL_RELATIONS = {
     "location",
@@ -34,6 +30,7 @@ FUNCTIONAL_RELATIONS = {
     "primary_tool",
     "reports_to",
     "headquartered_in",
+    "stack_or_location",
 }
 
 
@@ -48,13 +45,12 @@ class GraphTriple:
 
 _SENTENCE_RE = re.compile(r"(?:[\n\r]+|(?<=[.!?。！？；;])\s+)")
 
-# Clean-room bilingual entity-relation extraction patterns for zero-API-key operation
 _TRIPLE_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
     (
         re.compile(
             r"\b([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
             r"(?:works\s+at|works\s+for|joined)\s+"
-            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})",
+            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})"
         ),
         "works_at",
         "person",
@@ -64,7 +60,7 @@ _TRIPLE_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
         re.compile(
             r"\b([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
             r"(?:lives\s+in|moved\s+to|relocated\s+to|is\s+based\s+in)\s+"
-            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})",
+            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})"
         ),
         "lives_in",
         "person",
@@ -74,7 +70,7 @@ _TRIPLE_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
         re.compile(
             r"\b([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
             r"(?:reports\s+to)\s+"
-            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})",
+            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})"
         ),
         "reports_to",
         "person",
@@ -84,7 +80,7 @@ _TRIPLE_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
         re.compile(
             r"\b([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
             r"(?:leads|manages|maintains|owns|created)\s+"
-            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})",
+            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})"
         ),
         "manages",
         "person",
@@ -94,13 +90,12 @@ _TRIPLE_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
         re.compile(
             r"\b([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
             r"(?:uses|depends\s+on|runs\s+on|is\s+built\s+with|integrates\s+with)\s+"
-            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})",
+            r"([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})"
         ),
         "uses",
         "entity",
         "technology",
     ),
-    # Chinese patterns
     (
         re.compile(r"([\u4e00-\u9fffA-Za-z0-9_-]{2,16})在([\u4e00-\u9fffA-Za-z0-9_-]{2,20})(?:工作|任职)"),
         "works_at",
@@ -122,32 +117,152 @@ _TRIPLE_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
 ]
 
 
-def canonicalize_entity(name: str) -> str:
-    return re.sub(r"\s+", " ", (name or "").strip(" .,;:\"'()[]")).lower()
+_INLINE_PAREN_RE = re.compile(r"\s*\((?i:also\s+known\s+as|aka|abbr\.?|简称)[^)]*\)")
+_GRAPH_PRONOUN_RE = re.compile(r"^(He|She|They)\b")
+_GRAPH_SUBJ_RE = re.compile(
+    r"^([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,2})\s+"
+    r"\b(?:works|lives|moved|relocated|leads|manages|maintains|owns|created|joined|uses|reports)\b"
+)
 
 
-def extract_triples_heuristic(text: str) -> list[GraphTriple]:
+def extract_triples_syntactic(text: str) -> list[GraphTriple]:
     triples: list[GraphTriple] = []
     seen: set[tuple[str, str, str]] = set()
+    last_named_subject: str | None = None
     for sentence in _SENTENCE_RE.split(text or ""):
-        s = sentence.strip()
+        s = _INLINE_PAREN_RE.sub("", sentence.strip())
         if not s:
             continue
+        if last_named_subject and _GRAPH_PRONOUN_RE.match(s):
+            s = _GRAPH_PRONOUN_RE.sub(last_named_subject, s, count=1)
+        else:
+            subj_m = _GRAPH_SUBJ_RE.match(s)
+            if subj_m and subj_m.group(1).strip(" .,;:").lower() not in ("he", "she", "they", "i", "we", "user"):
+                last_named_subject = subj_m.group(1).strip(" .,;:")
+
         for pat, rel, src_t, dst_t in _TRIPLE_PATTERNS:
             for m in pat.finditer(s):
                 src = m.group(1).strip(" .,;:")
                 dst = m.group(2).strip(" .,;:")
-                if not src or not dst or canonicalize_entity(src) == canonicalize_entity(dst):
+                if not src or not dst or src.lower() == dst.lower():
                     continue
-                key = (canonicalize_entity(src), rel, canonicalize_entity(dst))
+                key = (src.lower(), rel, dst.lower())
                 if key not in seen:
                     seen.add(key)
                     triples.append(GraphTriple(src, rel, dst, src_t, dst_t))
     return triples
 
 
+def detect_weighted_communities(
+    node_ids: list[str],
+    edges: list[tuple[str, str, float]],
+    max_iterations: int = 25,
+) -> dict[str, str]:
+    """
+    Deterministic Weighted Label Propagation + Modularity (Q) refinement community detection.
+    Partitions connected components/subgraphs by edge density without external C++ graph deps.
+    """
+    if not node_ids:
+        return {}
+
+    adj: dict[str, dict[str, float]] = {nid: {} for nid in node_ids}
+    degrees: dict[str, float] = {nid: 0.0 for nid in node_ids}
+    total_weight = 0.0
+
+    for u, v, w in edges:
+        if u == v or w <= 0 or u not in adj or v not in adj:
+            continue
+        adj[u][v] = adj[u].get(v, 0.0) + w
+        adj[v][u] = adj[v].get(u, 0.0) + w
+        degrees[u] += w
+        degrees[v] += w
+        total_weight += w
+
+    labels: dict[str, str] = {nid: nid for nid in sorted(node_ids)}
+    if total_weight <= 1e-9:
+        return labels
+
+    two_m = 2.0 * total_weight
+
+    # Phase 1: Modularity-aware weighted label propagation (Louvain local moving pass)
+    for _ in range(max_iterations):
+        changed = False
+        for u in sorted(node_ids, key=lambda n: (-degrees[n], n)):
+            if not adj[u]:
+                continue
+            current_comm = labels[u]
+            comm_weights: dict[str, float] = collections.defaultdict(float)
+            for v, w in adj[u].items():
+                comm_weights[labels[v]] += w
+
+            best_comm = current_comm
+            best_gain = 0.0
+            k_u = degrees[u]
+
+            # Compute sum of degrees in candidate communities
+            sigma_tot: dict[str, float] = collections.defaultdict(float)
+            for n_other, c_other in labels.items():
+                if n_other != u:
+                    sigma_tot[c_other] += degrees[n_other]
+
+            base_in = comm_weights.get(current_comm, 0.0)
+            base_tot = sigma_tot.get(current_comm, 0.0)
+
+            for cand_comm in sorted(comm_weights.keys()):
+                if cand_comm == current_comm:
+                    continue
+                k_u_in = comm_weights[cand_comm]
+                cand_tot = sigma_tot.get(cand_comm, 0.0)
+                # Exact Newman-Girvan modularity delta for moving node u -> cand_comm
+                delta_q = ((k_u_in - base_in) / total_weight) - (
+                    k_u * (cand_tot - base_tot) / (two_m * total_weight)
+                )
+                if delta_q > best_gain + 1e-7:
+                    best_gain = delta_q
+                    best_comm = cand_comm
+
+            if best_comm != current_comm:
+                labels[u] = best_comm
+                changed = True
+        if not changed:
+            break
+
+    # Phase 2: Louvain super-node community aggregation (merge community pairs with positive Newman-Girvan delta_Q)
+    for _ in range(max_iterations):
+        comm_sigma: dict[str, float] = collections.defaultdict(float)
+        for nid, cid in labels.items():
+            comm_sigma[cid] += degrees[nid]
+
+        inter_weights: dict[tuple[str, str], float] = collections.defaultdict(float)
+        for u in node_ids:
+            cu = labels[u]
+            for v, w in adj[u].items():
+                cv = labels[v]
+                if cu < cv:
+                    inter_weights[(cu, cv)] += w
+
+        best_pair: tuple[str, str] | None = None
+        best_merge_gain = 0.0
+        for (ca, cb), w_ab in sorted(inter_weights.items()):
+            delta_q_merge = (w_ab / total_weight) - (
+                comm_sigma[ca] * comm_sigma[cb] / (two_m * total_weight)
+            )
+            if delta_q_merge > best_merge_gain + 1e-7:
+                best_merge_gain = delta_q_merge
+                best_pair = (ca, cb)
+
+        if best_pair is None:
+            break
+        keep_c, old_c = best_pair
+        for nid in node_ids:
+            if labels[nid] == old_c:
+                labels[nid] = keep_c
+
+    return labels
+
+
 class GraphManager:
-    """Maintains bi-temporal entity-relation triples, multi-hop BFS traversal, and dynamic dreaming."""
+    """Alias-resolving bi-temporal entity graph, multi-hop BFS, and modularity community consolidation."""
 
     def __init__(self, engine: "MemSlateEngine") -> None:
         self.engine = engine
@@ -155,6 +270,12 @@ class GraphManager:
         self._dream_queue: "queue.Queue[str | None]" = queue.Queue()
         self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+
+    def resolve_entity(self, namespace: str, raw_name: str) -> str:
+        if hasattr(self.engine, "reconciler"):
+            return self.engine.reconciler.resolver.resolve(namespace, raw_name)
+        norm = re.sub(r"\s+", " ", (raw_name or "").strip(" .,;:\"'()[]")).lower()
+        return BUILTIN_ENTITY_ALIASES.get(norm, norm)
 
     # ------------------------------------------------------------------
     # Entity-Relationship Indexing & Bi-Temporal Supersession
@@ -167,8 +288,7 @@ class GraphManager:
         memory_rows: list[dict[str, Any]],
         ts: str,
     ) -> int:
-        triples = self._extract_triples(text)
-        # Also convert structured (subject, predicate, object_value) facts into graph edges
+        triples = extract_triples_syntactic(text)
         for m in memory_rows:
             pred = str(m.get("predicate") or "").strip()
             obj = str(m.get("object_value") or "").strip()
@@ -179,14 +299,14 @@ class GraphManager:
         added = 0
         default_mem_id = memory_rows[0]["id"] if memory_rows else None
         for tri in triples:
-            src_canon = canonicalize_entity(tri.source)
-            dst_canon = canonicalize_entity(tri.target)
-            if not src_canon or not dst_canon:
+            src_canon = self.resolve_entity(namespace, tri.source)
+            dst_canon = self.resolve_entity(namespace, tri.target)
+            if not src_canon or not dst_canon or src_canon == dst_canon:
                 continue
+
             self._upsert_entity(namespace, tri.source.strip(), src_canon, tri.source_type, ts)
             self._upsert_entity(namespace, tri.target.strip(), dst_canon, tri.target_type, ts)
 
-            # Skip duplicate active edge
             dup = self.store.execute(
                 """
                 SELECT id FROM entity_relations
@@ -198,7 +318,6 @@ class GraphManager:
             if dup is not None:
                 continue
 
-            # Bi-temporal supersession for functional relations
             if tri.relation in FUNCTIONAL_RELATIONS:
                 self.store.execute(
                     """
@@ -224,6 +343,16 @@ class GraphManager:
 
         return added
 
+    def invalidate_superseded_memory_edges(self, namespace: str, old_memory_id: str, ts: str) -> None:
+        self.store.execute(
+            """
+            UPDATE entity_relations
+            SET status = 'superseded', valid_until = ?
+            WHERE namespace = ? AND memory_id = ? AND status = 'active'
+            """,
+            (ts, namespace, old_memory_id),
+        )
+
     def purge_document_graph(self, namespace: str, doc_id: str) -> None:
         self.store.execute(
             "DELETE FROM entity_relations WHERE namespace = ? AND document_id = ?",
@@ -239,82 +368,30 @@ class GraphManager:
         ts: str,
     ) -> None:
         row = self.store.execute(
-            "SELECT id, mention_count FROM entities WHERE namespace = ? AND canonical_name = ?",
+            "SELECT id, mention_count, name FROM entities WHERE namespace = ? AND canonical_name = ?",
             (namespace, canonical_name),
         ).fetchone()
         if row is None:
             ent_id = f"ent_{uuid.uuid4().hex[:14]}"
+            best_display = canonical_name.title() if display_name.isupper() and len(display_name) <= 4 else display_name
             self.store.execute(
                 """
                 INSERT INTO entities
                 (id, namespace, name, canonical_name, entity_type, metadata_json, mention_count, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)
                 """,
-                (ent_id, namespace, display_name, canonical_name, entity_type, ts, ts),
+                (ent_id, namespace, best_display, canonical_name, entity_type, ts, ts),
             )
         else:
+            # Prefer fuller display name over short acronym (e.g., "New York" over "NYC")
+            chosen_name = display_name if len(display_name) > len(str(row["name"])) else row["name"]
             self.store.execute(
-                "UPDATE entities SET mention_count = ?, updated_at = ? WHERE id = ?",
-                (int(row["mention_count"]) + 1, ts, row["id"]),
+                "UPDATE entities SET name = ?, mention_count = ?, updated_at = ? WHERE id = ?",
+                (chosen_name, int(row["mention_count"]) + 1, ts, row["id"]),
             )
 
-    def _extract_triples(self, text: str) -> list[GraphTriple]:
-        cfg = self.engine.config
-        if cfg.llm_provider.lower() == "openai" and cfg.llm_api_key:
-            try:
-                return self._extract_triples_llm(text)
-            except Exception:
-                pass
-        return extract_triples_heuristic(text)
-
-    def _extract_triples_llm(self, text: str) -> list[GraphTriple]:
-        cfg = self.engine.config
-        url = cfg.llm_base_url.rstrip("/") + "/chat/completions"
-        payload = {
-            "model": cfg.llm_model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Extract entity-relationship triples from the text. Return JSON with key 'triples' "
-                        "containing objects: {'source': str, 'relation': snake_case str, 'target': str, "
-                        "'source_type': str, 'target_type': str}."
-                    ),
-                },
-                {"role": "user", "content": text},
-            ],
-            "temperature": 0.0,
-            "response_format": {"type": "json_object"},
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {cfg.llm_api_key}",
-                "User-Agent": USER_AGENT,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        parsed = json.loads(body["choices"][0]["message"]["content"])
-        out: list[GraphTriple] = []
-        for item in parsed.get("triples", []):
-            if item.get("source") and item.get("relation") and item.get("target"):
-                out.append(
-                    GraphTriple(
-                        source=str(item["source"]),
-                        relation=str(item["relation"]),
-                        target=str(item["target"]),
-                        source_type=str(item.get("source_type") or "entity"),
-                        target_type=str(item.get("target_type") or "entity"),
-                    )
-                )
-        return out
-
     # ------------------------------------------------------------------
-    # Graph Snapshot & Multi-Hop BFS Traversal
+    # Graph Snapshot & Alias-Resolved Multi-Hop BFS Traversal
     # ------------------------------------------------------------------
     def get_namespace_graph(self, namespace: str, include_superseded: bool = False) -> dict[str, Any]:
         ns = self.engine.validate_namespace(namespace)
@@ -334,6 +411,7 @@ class GraphManager:
                 "entityId": r["id"],
                 "name": r["name"],
                 "type": r["entity_type"],
+                "communityId": r["community_id"],
                 "mentionCount": int(r["mention_count"]),
             }
             for r in ent_rows
@@ -367,7 +445,7 @@ class GraphManager:
         include_superseded: bool = False,
     ) -> dict[str, Any]:
         ns = self.engine.validate_namespace(namespace)
-        seed = canonicalize_entity(seed_entity)
+        seed = self.resolve_entity(ns, seed_entity)
         hops = max(1, min(5, int(max_hops)))
         status_sql = "" if include_superseded else "AND status = 'active'"
 
@@ -427,6 +505,7 @@ class GraphManager:
                 "id": r["canonical_name"],
                 "name": r["name"],
                 "type": r["entity_type"],
+                "communityId": r["community_id"],
                 "mentionCount": int(r["mention_count"]),
             }
             for r in ent_rows
@@ -450,6 +529,7 @@ class GraphManager:
         return {
             "namespace": ns,
             "seed": seed,
+            "resolvedFrom": seed_entity,
             "maxHops": hops,
             "nodes": nodes,
             "edges": list(discovered_edges.values()),
@@ -458,7 +538,7 @@ class GraphManager:
         }
 
     # ------------------------------------------------------------------
-    # Background Dynamic Dreaming & Cross-Document Memory Clustering
+    # Modularity Graph Community Detection & Consolidation
     # ------------------------------------------------------------------
     def start_background_worker(self) -> None:
         if self._worker_thread is not None and self._worker_thread.is_alive():
@@ -499,10 +579,38 @@ class GraphManager:
         self,
         namespace: str,
         min_cluster_size: int = 2,
-        similarity_threshold: float = 0.25,
+        similarity_threshold: float = 0.30,
     ) -> dict[str, Any]:
-        """Cluster related memories across documents and synthesize `aggregated_*` summary memories."""
+        """
+        Run Louvain-style modularity community detection over both entities and memories,
+        persist `entities.community_id`, and synthesize `aggregated_*` reflection memories.
+        """
         ns = self.engine.ensure_namespace(namespace)
+
+        # 1. Entity-graph community assignment
+        ent_rows = self.store.execute(
+            "SELECT canonical_name FROM entities WHERE namespace = ?",
+            (ns,),
+        ).fetchall()
+        ent_names = [str(r["canonical_name"]) for r in ent_rows if r["canonical_name"] != "user"]
+        rel_rows = self.store.execute(
+            "SELECT document_id, source_entity, target_entity, weight FROM entity_relations WHERE namespace = ? AND status = 'active'",
+            (ns,),
+        ).fetchall()
+        ent_edges = [
+            (str(r["source_entity"]), str(r["target_entity"]), float(r["weight"]))
+            for r in rel_rows
+            if r["source_entity"] != "user" and r["target_entity"] != "user"
+        ]
+        if ent_names:
+            ent_comms = detect_weighted_communities(ent_names, ent_edges)
+            for ename, cid in ent_comms.items():
+                self.store.execute(
+                    "UPDATE entities SET community_id = ? WHERE namespace = ? AND canonical_name = ?",
+                    (f"comm_{hashlib.sha1(cid.encode()).hexdigest()[:8]}", ns, ename),
+                )
+
+        # 2. Memory affinity graph + modularity community clustering
         rows = self.store.execute(
             """
             SELECT id, document_id, content, category, buckets_json, group_name, embedding
@@ -521,15 +629,12 @@ class GraphManager:
             self.store.commit()
             return {"namespace": ns, "clustersFormed": 0, "aggregatedIds": []}
 
-        # Precompute entity sets per document to combine graph co-reference + vector similarity
         doc_entities: dict[str, set[str]] = collections.defaultdict(set)
-        rel_rows = self.store.execute(
-            "SELECT document_id, source_entity, target_entity FROM entity_relations WHERE namespace = ? AND status = 'active'",
-            (ns,),
-        ).fetchall()
         for rr in rel_rows:
             if rr["document_id"]:
-                doc_entities[str(rr["document_id"])].update([str(rr["source_entity"]), str(rr["target_entity"])])
+                doc_entities[str(rr["document_id"])].update(
+                    [str(rr["source_entity"]), str(rr["target_entity"])]
+                )
 
         items = [
             {
@@ -539,46 +644,44 @@ class GraphManager:
                 "buckets": json.loads(r["buckets_json"] or "[]"),
                 "group": r["group_name"],
                 "vec": unpack_vector(r["embedding"]),
-                "entities": doc_entities.get(str(r["document_id"] or ""), set()),
+                "entities": doc_entities.get(str(r["document_id"] or ""), set()) - {"user"},
             }
             for r in rows
         ]
 
-        assigned: set[int] = set()
-        clusters: list[list[dict[str, Any]]] = []
-
-        for i, anchor in enumerate(items):
-            if i in assigned:
-                continue
-            cluster = [anchor]
-            assigned.add(i)
+        mem_ids = [it["id"] for it in items]
+        affinity_edges: list[tuple[str, str, float]] = []
+        for i in range(len(items)):
             for j in range(i + 1, len(items)):
-                if j in assigned:
+                if items[i]["group"] != items[j]["group"]:
                     continue
-                cand = items[j]
-                if cand["group"] != anchor["group"]:
-                    continue
-                sim = cosine_similarity(anchor["vec"], cand["vec"])
-                shared_ents = (anchor["entities"] & cand["entities"]) - {"user"}
-                if sim >= similarity_threshold or bool(shared_ents):
-                    cluster.append(cand)
-                    assigned.add(j)
+                sim = cosine_similarity(items[i]["vec"], items[j]["vec"])
+                e1, e2 = items[i]["entities"], items[j]["entities"]
+                ent_jacc = (len(e1 & e2) / len(e1 | e2)) if (e1 and e2) else 0.0
+                weight = 0.65 * sim + 0.35 * ent_jacc
+                if sim >= similarity_threshold or ent_jacc > 0.0:
+                    affinity_edges.append((items[i]["id"], items[j]["id"], max(weight, 0.35)))
 
-            # Consolidate clusters that span at least min_cluster_size memories
-            if len(cluster) >= min_cluster_size:
-                clusters.append(cluster)
+        comm_map = detect_weighted_communities(mem_ids, affinity_edges)
+        grouped: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        by_id = {it["id"]: it for it in items}
+        for mid, comm_label in comm_map.items():
+            grouped[comm_label].append(by_id[mid])
 
         ts = datetime.now(timezone.utc).isoformat()
         aggregated_ids: list[str] = []
 
-        for cluster in clusters:
+        for cluster in grouped.values():
+            if len(cluster) < min_cluster_size:
+                continue
             member_ids = sorted(m["id"] for m in cluster)
             digest = hashlib.sha1("|".join(member_ids).encode("utf-8")).hexdigest()[:14]
             agg_id = f"aggregated_{digest}"
 
             merged_buckets = sorted({b for m in cluster for b in m["buckets"]})
             summary_text = self._synthesize_cluster_summary([m["content"] for m in cluster])
-            vec = pack_vector(self.engine.embedder.embed_one(summary_text))
+            vec_list = self.engine.embedder.embed_one(summary_text)
+            vec_blob = pack_vector(vec_list)
             meta_json = json.dumps({"consolidatedFrom": member_ids, "clusterSize": len(member_ids)})
 
             self.store.execute(
@@ -601,12 +704,12 @@ class GraphManager:
                     json.dumps(merged_buckets),
                     meta_json,
                     cluster[0]["group"],
-                    vec,
+                    vec_blob,
                     ts,
                     ts,
                 ),
             )
-            self.store.index_fts(agg_id, ns, "memory", summary_text)
+            self.store.index_item(agg_id, ns, "memory", summary_text, vec_blob)
             aggregated_ids.append(agg_id)
 
         self.store.execute(
@@ -622,7 +725,7 @@ class GraphManager:
 
     def _synthesize_cluster_summary(self, facts: list[str]) -> str:
         cfg = self.engine.config
-        if cfg.llm_provider.lower() == "openai" and cfg.llm_api_key:
+        if cfg.llm_provider.lower() in ("auto", "openai") and cfg.llm_api_key:
             try:
                 url = cfg.llm_base_url.rstrip("/") + "/chat/completions"
                 payload = {
@@ -630,7 +733,7 @@ class GraphManager:
                     "messages": [
                         {
                             "role": "system",
-                            "content": "Synthesize these related user/project facts into one concise, factual sentence.",
+                            "content": "Synthesize these related community facts into one cohesive, factual insight.",
                         },
                         {"role": "user", "content": "\n".join(f"- {f}" for f in facts)},
                     ],
@@ -642,7 +745,6 @@ class GraphManager:
                     headers={
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {cfg.llm_api_key}",
-                        "User-Agent": USER_AGENT,
                     },
                     method="POST",
                 )
@@ -651,6 +753,5 @@ class GraphManager:
                 return str(body["choices"][0]["message"]["content"]).strip()
             except Exception:
                 pass
-
         cleaned = [f.rstrip(".。") for f in facts[:6]]
         return "; ".join(cleaned) + "."

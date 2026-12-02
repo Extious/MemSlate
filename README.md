@@ -1,84 +1,42 @@
-# MemSlate
+# MemSlate (`v1.0.0`)
 
-**MemSlate** (`v0.2.0`) is a 100% open-source ([MIT License](https://choosealicense.com/licenses/mit/)), clean-room AI memory, knowledge graph, and context engine written from scratch in Python.
+**MemSlate** is a 100% open-source ([MIT License](https://choosealicense.com/licenses/mit/)), production-grade AI memory, bi-temporal entity graph, and context engine written in Python.
 
-It implements an HTTP REST & MCP contract compatible with the public [Supermemory v5 API specification](https://supermemory.ai/docs) (along with legacy `/v3` and `/v4` migration routes inspired by [s11ngh/supermemory-selfhosted](https://github.com/s11ngh/supermemory-selfhosted)), enabling [Supermemory](https://github.com/supermemoryai/supermemory) SDKs, Claude Code, Cursor, and custom AI agents to connect to an auditable, zero-document-limit Python backend.
+It provides a clean-room implementation compatible with the public [Supermemory v5 API specification](https://supermemory.ai/docs), [Supermemory MCP](https://supermemory.ai/docs/supermemory-mcp/mcp), and the [Memory Router](https://ai-sdk.dev/providers/community-providers/supermemory) proxy contract (plus `/v3` and `/v4` migration routes inspired by [s11ngh/supermemory-selfhosted](https://github.com/s11ngh/supermemory-selfhosted)) — eliminating closed-source server binaries and the 10,000-document self-hosted Lite cap ([Local vs. Enterprise documentation](https://supermemory.ai/docs/self-hosting/local-vs-enterprise)).
 
-## Core Capabilities
+## Production Kernel Architecture (`v1.0.0`)
 
-- **Full v5 Namespace-Scoped API (`/ns/{namespace}/*`)**: Strict tenant isolation (`^[a-zA-Z0-9_:-]+$`), document append/diff on repeated IDs, canonical `PATCH` replacement, batch ingestion, multipart file uploads, and unified resource listing ([v5 Content Management Reference](https://supermemory.ai/docs/v5/api-reference/content-management)).
-- **Real-Time Notion Connector & Signed Webhooks**: Pulls Notion pages, database properties, and recursive block trees into structured Markdown (`/ns/{namespace}/connectors`), and processes real-time incremental `page.*` / `comment.*` updates verified via HMAC-SHA256 `X-Notion-Signature` ([Notion Webhooks Reference](https://developers.notion.com/reference/webhooks), [Notion Connector Guide](https://supermemory.ai/docs/connectors/notion)).
-- **Bi-Temporal Entity Graph & Async Dynamic Dreaming**: Extracts `(source, relation, target)` entity triples, supersedes functional edges while preserving historical `valid_until` lineage, supports multi-hop BFS traversal (`/ns/{namespace}/graph/traverse`), and runs a background consolidation worker producing `aggregated_*` cluster summaries ([v5 Profiles & Consolidation](https://supermemory.ai/docs/migration/api-v5-profiles)).
-- **Native MCP Server (Stdio + Streamable HTTP)**: Built-in Model Context Protocol JSON-RPC 2.0 server via `memslate-mcp` (`stdio`) and `POST /mcp` / `POST /ns/{namespace}/mcp`, exposing `add_memory`, `search_memory`, `recall`, `get_profile`, `context`, `forget_memory`, `memory_graph`, `list_spaces`, and `select_space` ([MCP Overview](https://supermemory.ai/docs/supermemory-mcp/mcp)).
-- **Query Rewriting & Cross-Encoder Reranking**: Supports `rewriteQuery: true` (LLM or bilingual synonym/denoising query expansion with multi-query RRF consensus) and `rerank: "order" | "aggregate"` (compatible with standard `/v1/rerank` endpoints for Jina, Cohere, BGE/vLLM/TEI, plus offline IDF + token-span proximity scoring) ([v5 Search Specification](https://supermemory.ai/docs/migration/api-v5-recall)).
-- **Zero Mandatory Dependencies & Dual Runtime**: Runs out of the box on Python 3.9+ standard library (`sqlite3` WAL + FTS5 BM25 + multi-threaded HTTP server), and upgrades cleanly to **FastAPI + Uvicorn** when installed.
+1. **Native C SIMD Vector Index (`sqlite-vec`) + ONNX Neural Embeddings (`fastembed`) + True RRF**:
+   - Partition-isolated KNN search via `sqlite-vec` `vec0` virtual tables (`namespace TEXT PARTITION KEY`) paired with SQLite **FTS5 BM25** lexical search and **Reciprocal Rank Fusion (RRF)** ([v5 Search Specification](https://supermemory.ai/docs/migration/api-v5-recall)).
+   - Runs local ONNX neural embeddings (`BAAI/bge-small-en-v1.5`, `BAAI/bge-m3`, etc.) via `fastembed` out of the box, or pooled `httpx` OpenAI-compatible `/v1/embeddings` with automatic batching and `429 Retry-After` exponential backoff.
+   - Includes PostgreSQL `pgvector` HNSW schema support (`memslate/vector_index.py`) for multi-node deployments.
+2. **Two-Stage LLM Memory Reconciler & Cross-Alias Entity Disambiguation (`memslate/reconciler.py`)**:
+   - **Stage 1**: Extracts atomic candidate facts, temporal validity windows (`expires_at`), pronoun coreference (`She`/`He` -> canonical subject), and inline alias definitions (`Project Apollo (aka PA)`).
+   - **Stage 2**: Retrieves Top-K semantically related active memories via `sqlite-vec` ANN and executes structured **`ADD` / `UPDATE` / `SUPERSEDE` / `DELETE` / `NOOP`** reconciliation — resolving implicit transitions (e.g., migrating off AWS onto GCP), unifying cross-alias duplicates (`NYC` == `New York City`, `PG` == `PostgreSQL`), and evicting superseded vectors from active KNN while preserving full lineage history ([Memory vs RAG](https://supermemory.ai/docs/concepts/memory-vs-rag)).
+3. **Modularity Graph Community Detection & Reflection (`memslate/graph.py`)**:
+   - Maintains bi-temporal entity-relation edges (`valid_from` / `valid_until`), alias-resolved multi-hop BFS traversal (`/ns/{ns}/graph/traverse`), and **Newman-Girvan modularity (Louvain local-moving) community detection** producing hierarchical `aggregated_*` community reflections ([v5 Profiles & Consolidation](https://supermemory.ai/docs/migration/api-v5-profiles)).
+4. **Crash-Safe Durable Job Queue, Industrial Notion Sync & Multi-Modal AST Ingestion**:
+   - **Durable SQLite Job Queue (`memslate/worker.py`)**: Lease-locked (`locked_until`) background workers with automatic boot-time stale-job recovery, jittered exponential backoff, and dead-letter isolation.
+   - **Industrial Notion Connector (`memslate/connectors.py`)**: Full Notion OAuth 2.0 flow (`/oauth/notion/callback`), Page + Database row pagination (`POST /v1/databases/{id}/query`), `last_edited_time` incremental cursor watermarking, `429 Retry-After` backoff, and real-time `X-Notion-Signature` HMAC-SHA256 webhooks ([Notion Webhooks Reference](https://developers.notion.com/reference/webhooks), [Notion Connector Guide](https://supermemory.ai/docs/connectors/notion)).
+   - **PDF, Webpage & AST Chunker (`memslate/ingestion.py`)**: Binary PDF text & metadata extraction via `pypdf`, clean HTML/URL Markdown extraction, Python `ast` class/function boundary chunking, and polyglot code symbol chunking.
+5. **FastAPI ASGI Server, Neural Cross-Encoder Reranker, Streamable HTTP + SSE MCP & Memory Router**:
+   - **ONNX Cross-Encoder Reranking (`memslate/reranker.py`)**: Local `fastembed` `TextCrossEncoder` (`Xenova/ms-marco-MiniLM-L-6-v2`) plus `/v1/rerank` HTTP support (Jina / Cohere / vLLM / TEI).
+   - **Streamable HTTP + SSE MCP (`memslate/mcp_server.py`)**: Supports `Mcp-Session-Id` stateful sessions, `GET /mcp/sse` Server-Sent Events, `POST /mcp`, and `memslate-mcp` (`stdio`).
+   - **Transparent Memory Router (`memslate/router_proxy.py`)**: OpenAI-compatible `/router/{namespace}/v1/chat/completions` proxy (`stream=False` and `stream=True` SSE) that injects `<memslate_context>` automatically and learns from every turn.
 
-## Quickstart
-
-### 1. Run HTTP + MCP Server Directly (Zero Dependencies)
-
-```bash
-python3 -m memslate --port 6767
-```
-
-### 2. Connect Claude Code / Cursor / Claude Desktop via Native MCP
-
-**Option A — Remote Streamable HTTP MCP (`/mcp`):**
-
-```json
-{
-  "mcpServers": {
-    "memslate": {
-      "url": "http://localhost:6767/ns/my_workspace/mcp"
-    }
-  }
-}
-```
-
-**Option B — Local Stdio MCP (`memslate-mcp`):**
-
-```json
-{
-  "mcpServers": {
-    "memslate": {
-      "command": "python3",
-      "args": ["-m", "memslate.mcp_server", "--namespace", "my_workspace"]
-    }
-  }
-}
-```
-
-### 3. Run with FastAPI + Uvicorn or Docker Compose
+## Installation & Quickstart
 
 ```bash
-pip install -e ".[fastapi]"
+pip install -e ".[onnx,dev]"
 memslate --host 0.0.0.0 --port 6767
-# or via Docker:
-cp .env.example .env && docker compose up -d
 ```
 
-## API Overview
-
-| Category | Endpoint | Description |
-| :--- | :--- | :--- |
-| **System** | `GET /health` | Unauthenticated server & SQLite FTS5 status check |
-| **Namespaces** | `GET /ns`, `GET/PATCH/DELETE /ns/{ns}` | Manage isolated namespaces (`moveTo` migration supported) |
-| **Ingest** | `POST /ns/{ns}/document` (`/batch`, `/file`) | Ingest text, batches (1–600), or multipart files (`memory` / `superrag`) |
-| **Documents & Memories** | `GET/PATCH/DELETE /ns/{ns}/document/{id}`, `GET /ns/{ns}/memories/{id}` | Inspect derived chunks/memories, lineage `history`, or replace source |
-| **Forgetting** | `DELETE /ns/{ns}/memories` (`/semantic`) | Exact ID soft-delete or semantic forget (`dryRun: true` preview) |
-| **Hybrid Search** | `POST /ns/{ns}/search` | `hybrid` / `memories` / `chunks` recall with `rewriteQuery` & `rerank` |
-| **User Profiles** | `POST /ns/{ns}/profile`, `GET/PUT/DELETE .../buckets` | Instant `static`, dated `dynamic`, and custom namespace buckets |
-| **Entity Graph & Dreaming** | `GET /ns/{ns}/graph`, `POST .../graph/traverse`, `POST .../dream` | Bi-temporal knowledge graph snapshot, multi-hop BFS, & cluster synthesis |
-| **Notion Connector** | `POST/GET /ns/{ns}/connectors`, `POST .../{id}/sync`, `POST /webhooks/notion/{id}` | Pull Notion pages/blocks & handle real-time `X-Notion-Signature` webhooks |
-| **Native MCP** | `POST /mcp`, `POST /ns/{ns}/mcp`, CLI `memslate-mcp` | JSON-RPC 2.0 tools, `context` prompt, and `memslate://` resources |
-| **Legacy Bridge** | `/v3/documents*`, `/v3/search`, `/v4/search`, `/v4/profile` | Drop-in v3/v4 backward compatibility |
-
-## Running Tests
+Run the full unit & production kernel test suite:
 
 ```bash
-python3 -m unittest discover -s tests -v
+pytest -v
 ```
 
-## License & Clean-Room Attribution
+## License
 
-Released under the [MIT License](./LICENSE). MemSlate is an independent clean-room Python implementation built from publicly documented REST & webhook specifications ([Supermemory Documentation](https://supermemory.ai/docs), [Notion Webhooks](https://developers.notion.com/reference/webhooks)) and inspired by the MIT-licensed API compatibility design of [s11ngh/supermemory-selfhosted](https://github.com/s11ngh/supermemory-selfhosted). It contains zero code or assets from any proprietary server binary.
+Released under the [MIT License](./LICENSE). MemSlate is an independent clean-room Python implementation built from publicly documented REST, MCP, and webhook specifications ([Supermemory Documentation](https://supermemory.ai/docs), [Notion Webhooks](https://developers.notion.com/reference/webhooks)).

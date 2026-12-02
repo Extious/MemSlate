@@ -1,53 +1,94 @@
-"""Native Model Context Protocol (MCP) Server for MemSlate (Stdio + Streamable HTTP JSON-RPC 2.0)."""
+"""Native Model Context Protocol (MCP) Server: Stdio + Streamable HTTP Sessions + SSE."""
 
 from __future__ import annotations
 
 import argparse
 import io
 import json
+import queue
+import secrets
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
-from memslate import __version__
 from memslate.config import MemSlateConfig
-from memslate.engine import MemSlateEngine, MemSlateError
 
-SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSION = "2025-03-26"
+
+
+class MCPSessionState:
+    """Tracks per-session active namespace and SSE outbound event queue for MCP Streamable HTTP/SSE."""
+
+    def __init__(self, session_id: str, namespace: str) -> None:
+        self.session_id = session_id
+        self.active_namespace = namespace
+        self.events: "queue.Queue[str | None]" = queue.Queue()
 
 
 class MemSlateMCPServer:
-    """Zero-dependency MCP JSON-RPC 2.0 dispatcher supporting tools, prompts, and resources."""
+    """Production MCP JSON-RPC 2.0 server supporting stdio, Streamable HTTP sessions, and SSE."""
 
-    def __init__(self, engine: MemSlateEngine, default_namespace: str = "default") -> None:
+    def __init__(self, engine: Any, default_namespace: str = "default") -> None:
         self.engine = engine
         self.active_namespace = self.engine.validate_namespace(default_namespace)
+        self._sessions: dict[str, MCPSessionState] = {}
+        self._session_lock = threading.Lock()
 
-    # ------------------------------------------------------------------
-    # JSON-RPC 2.0 Envelope Handling
-    # ------------------------------------------------------------------
+    def create_or_get_session(
+        self,
+        session_id: str | None = None,
+        namespace: str | None = None,
+    ) -> MCPSessionState:
+        ns = self.engine.validate_namespace(namespace or self.active_namespace)
+        with self._session_lock:
+            if session_id and session_id in self._sessions:
+                return self._sessions[session_id]
+            sid = session_id or f"mcp_{secrets.token_urlsafe(16)}"
+            sess = MCPSessionState(sid, ns)
+            self._sessions[sid] = sess
+            return sess
+
+    def close_session(self, session_id: str) -> bool:
+        with self._session_lock:
+            sess = self._sessions.pop(session_id, None)
+        if sess is not None:
+            sess.events.put(None)
+            return True
+        return False
+
     def handle_payload(
         self,
         payload: dict[str, Any] | list[Any],
         namespace_override: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
+        sess = self._sessions.get(session_id) if session_id else None
         if isinstance(payload, list):
             responses = []
             for item in payload:
                 if isinstance(item, dict):
-                    res = self._dispatch_single(item, namespace_override=namespace_override)
+                    res = self._dispatch_single(item, namespace_override=namespace_override, session=sess)
                     if res is not None:
                         responses.append(res)
-            return responses if responses else None
-        if isinstance(payload, dict):
-            return self._dispatch_single(payload, namespace_override=namespace_override)
-        return self._error(None, -32600, "Invalid JSON-RPC request")
+            out = responses if responses else None
+        elif isinstance(payload, dict):
+            out = self._dispatch_single(payload, namespace_override=namespace_override, session=sess)
+        else:
+            out = self._error(None, -32600, "Invalid JSON-RPC request")
+
+        if sess is not None and out is not None:
+            sess.events.put(json.dumps(out, ensure_ascii=False))
+        return out
 
     def _dispatch_single(
         self,
         msg: dict[str, Any],
         namespace_override: str | None = None,
+        session: MCPSessionState | None = None,
     ) -> dict[str, Any] | None:
+        from memslate.engine import MemSlateError
+
         req_id = msg.get("id")
         is_notification = "id" not in msg
         method = str(msg.get("method") or "")
@@ -56,12 +97,11 @@ class MemSlateMCPServer:
         if not method:
             return None if is_notification else self._error(req_id, -32600, "Missing 'method'")
 
-        # Notifications (e.g. notifications/initialized) produce no response object
         if is_notification or method.startswith("notifications/"):
             return None
 
         try:
-            result = self._invoke_method(method, params, namespace_override=namespace_override)
+            result = self._invoke_method(method, params, namespace_override=namespace_override, session=session)
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
         except KeyError as exc:
             return self._error(req_id, -32601, f"Method or item not found: {exc}")
@@ -74,15 +114,16 @@ class MemSlateMCPServer:
     def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
-    # ------------------------------------------------------------------
-    # MCP Core Methods
-    # ------------------------------------------------------------------
     def _invoke_method(
         self,
         method: str,
         params: dict[str, Any],
         namespace_override: str | None = None,
+        session: MCPSessionState | None = None,
     ) -> dict[str, Any]:
+        from memslate import __version__
+        from memslate.engine import MemSlateError
+
         if method == "initialize":
             client_proto = str(params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSION)
             return {
@@ -112,7 +153,7 @@ class MemSlateMCPServer:
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            return self._call_tool(tool_name, args, namespace_override=namespace_override)
+            return self._call_tool(tool_name, args, namespace_override=namespace_override, session=session)
 
         if method == "prompts/list":
             return {
@@ -121,11 +162,7 @@ class MemSlateMCPServer:
                         "name": "context",
                         "description": "Inject user static preferences and recent dynamic context for the active space.",
                         "arguments": [
-                            {
-                                "name": "namespace",
-                                "description": "Optional namespace/space override",
-                                "required": False,
-                            }
+                            {"name": "namespace", "description": "Optional namespace/space override", "required": False}
                         ],
                     }
                 ]
@@ -136,22 +173,17 @@ class MemSlateMCPServer:
             if pname != "context":
                 raise KeyError(pname)
             p_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            ns = self._resolve_ns(p_args, namespace_override)
+            ns = self._resolve_ns(p_args, namespace_override, session)
             prof = self.engine.get_profile(ns)
-            formatted = self._format_profile_markdown(ns, prof)
             return {
                 "description": f"MemSlate profile context for namespace '{ns}'",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": {"type": "text", "text": formatted},
-                    }
-                ],
+                "messages": [{"role": "user", "content": {"type": "text", "text": self._format_profile_markdown(ns, prof)}}],
             }
 
         if method == "resources/list":
             ns_list = self.engine.list_namespaces()["namespaces"]
-            ns_names = [x["namespace"] for x in ns_list] or [self.active_namespace]
+            default_ns = session.active_namespace if session else self.active_namespace
+            ns_names = [x["namespace"] for x in ns_list] or [default_ns]
             resources = []
             for n in ns_names:
                 resources.append(
@@ -176,8 +208,7 @@ class MemSlateMCPServer:
             uri = str(params.get("uri") or "")
             if not uri.startswith("memslate://"):
                 raise MemSlateError(f"Unsupported resource URI: {uri}", 400)
-            body_part = uri[len("memslate://") :]
-            parts = [p for p in body_part.split("/") if p]
+            parts = [p for p in uri[len("memslate://") :].split("/") if p]
             if len(parts) != 2:
                 raise MemSlateError(f"Invalid MemSlate resource URI: {uri}", 400)
             ns, kind = parts[0], parts[1]
@@ -199,13 +230,16 @@ class MemSlateMCPServer:
 
         raise KeyError(method)
 
-    def _resolve_ns(self, args: dict[str, Any], namespace_override: str | None) -> str:
-        raw = args.get("namespace") or args.get("containerTag") or namespace_override or self.active_namespace
+    def _resolve_ns(
+        self,
+        args: dict[str, Any],
+        namespace_override: str | None,
+        session: MCPSessionState | None = None,
+    ) -> str:
+        fallback = session.active_namespace if session else self.active_namespace
+        raw = args.get("namespace") or args.get("containerTag") or namespace_override or fallback
         return self.engine.validate_namespace(str(raw))
 
-    # ------------------------------------------------------------------
-    # Tool Definitions & Execution
-    # ------------------------------------------------------------------
     @staticmethod
     def _tool_definitions() -> list[dict[str, Any]]:
         return [
@@ -238,12 +272,12 @@ class MemSlateMCPServer:
             },
             {
                 "name": "search_memory",
-                "description": "Hybrid semantic + BM25 recall over stored memories and source chunks.",
+                "description": "Hybrid RRF (sqlite-vec ANN + FTS5 BM25) recall over stored memories and source chunks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Natural-language search query"},
-                        "namespace": {"type": "string", "description": "Optional space/namespace override"},
+                        "query": {"type": "string"},
+                        "namespace": {"type": "string"},
                         "searchMode": {"type": "string", "enum": ["hybrid", "memories", "chunks"], "default": "hybrid"},
                         "limit": {"type": "integer", "default": 8},
                     },
@@ -266,22 +300,12 @@ class MemSlateMCPServer:
             {
                 "name": "get_profile",
                 "description": "Fetch maintained static preferences, recent dynamic activity, and profile buckets.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "namespace": {"type": "string"},
-                    },
-                },
+                "inputSchema": {"type": "object", "properties": {"namespace": {"type": "string"}}},
             },
             {
                 "name": "context",
                 "description": "Return formatted Markdown user profile context for conversation initialization.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "namespace": {"type": "string"},
-                    },
-                },
+                "inputSchema": {"type": "object", "properties": {"namespace": {"type": "string"}}},
             },
             {
                 "name": "forget_memory",
@@ -298,11 +322,11 @@ class MemSlateMCPServer:
             },
             {
                 "name": "memory_graph",
-                "description": "Inspect the namespace entity-relationship graph or run multi-hop traversal from an entity.",
+                "description": "Inspect the namespace entity-relationship graph or run alias-resolved multi-hop BFS.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "entity": {"type": "string", "description": "Optional seed entity for multi-hop BFS"},
+                        "entity": {"type": "string"},
                         "maxHops": {"type": "integer", "default": 2},
                         "namespace": {"type": "string"},
                     },
@@ -329,20 +353,19 @@ class MemSlateMCPServer:
         name: str,
         args: dict[str, Any],
         namespace_override: str | None = None,
+        session: MCPSessionState | None = None,
     ) -> dict[str, Any]:
-        ns = self._resolve_ns(args, namespace_override)
+        ns = self._resolve_ns(args, namespace_override, session)
 
         if name in ("add_memory", "memory"):
             action = str(args.get("action") or "save").lower()
             content = str(args.get("content") or "").strip()
             if action == "forget":
-                out = self.engine.forget_memories_semantic(ns, {"query": content, "threshold": 0.25})
-                return self._text_result(out)
+                return self._text_result(self.engine.forget_memories_semantic(ns, {"query": content, "threshold": 0.25}))
             doc_payload: dict[str, Any] = {"content": content, "dreaming": "instant"}
             if args.get("id"):
                 doc_payload["id"] = str(args["id"])
-            res = self.engine.add_document(ns, doc_payload)
-            return self._text_result(res)
+            return self._text_result(self.engine.add_document(ns, doc_payload))
 
         if name == "search_memory":
             res = self.engine.search(
@@ -396,33 +419,31 @@ class MemSlateMCPServer:
 
         if name == "memory_graph":
             entity = str(args.get("entity") or "").strip()
-            if entity:
-                res = self.engine.graph.traverse(ns, entity, max_hops=int(args.get("maxHops", 2)))
-            else:
-                res = self.engine.graph.get_namespace_graph(ns)
+            res = (
+                self.engine.graph.traverse(ns, entity, max_hops=int(args.get("maxHops", 2)))
+                if entity
+                else self.engine.graph.get_namespace_graph(ns)
+            )
             return self._text_result(res)
 
         if name == "list_spaces":
             out = self.engine.list_namespaces()
-            out["activeSpace"] = self.active_namespace
+            out["activeSpace"] = session.active_namespace if session else self.active_namespace
             return self._text_result(out)
 
         if name == "select_space":
             target = self.engine.ensure_namespace(str(args.get("namespace") or ""))
-            self.active_namespace = target
-            return self._text_result({"activeSpace": self.active_namespace})
+            if session is not None:
+                session.active_namespace = target
+            else:
+                self.active_namespace = target
+            return self._text_result({"activeSpace": target})
 
-        return {
-            "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
-            "isError": True,
-        }
+        return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
     @staticmethod
     def _text_result(data: Any) -> dict[str, Any]:
-        return {
-            "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
-            "isError": False,
-        }
+        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
 
     @staticmethod
     def _format_profile_markdown(namespace: str, prof: dict[str, Any]) -> str:
@@ -439,9 +460,6 @@ class MemSlateMCPServer:
             lines.append("\n(No stored memories in this space yet.)")
         return "\n".join(lines)
 
-    # ------------------------------------------------------------------
-    # Stdio Stream Loop (Claude Code / Cursor / Claude Desktop / Codex)
-    # ------------------------------------------------------------------
     def serve_stdio(
         self,
         in_stream: io.TextIOBase | None = None,
@@ -468,11 +486,10 @@ class MemSlateMCPServer:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from memslate.engine import MemSlateEngine
+
     cfg = MemSlateConfig.from_env()
-    parser = argparse.ArgumentParser(
-        prog="memslate-mcp",
-        description="MemSlate Native MCP Server (stdio JSON-RPC 2.0)",
-    )
+    parser = argparse.ArgumentParser(prog="memslate-mcp", description="MemSlate Native MCP Server")
     parser.add_argument("--db", default=str(cfg.resolved_db_path()), help="Path to SQLite database file")
     parser.add_argument("--namespace", default="default", help="Initial active namespace/space")
     args = parser.parse_args(argv)

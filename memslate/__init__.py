@@ -1,10 +1,10 @@
-"""MemSlate: Clean-room open-source AI memory & context engine (Supermemory v5 compatible)."""
+"""MemSlate v1.0: Production open-source AI memory, bi-temporal entity graph & context engine."""
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"
 
 from memslate.config import MemSlateConfig
-from memslate.engine import MemSlateEngine
+from memslate.engine import MemSlateEngine, MemSlateError
 
-__all__ = ["MemSlateConfig", "MemSlateEngine", "__version__"]
+__all__ = ["MemSlateConfig", "MemSlateEngine", "MemSlateError", "__version__"]

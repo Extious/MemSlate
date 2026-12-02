@@ -1,20 +1,37 @@
-"""Query rewriting (multi-query expansion) and Cross-Encoder / proximity reranking."""
+"""Production Query Rewriter & Neural Cross-Encoder Reranker (`fastembed` ONNX + `/v1/rerank` + IDF/span)."""
 
 from __future__ import annotations
 
 import collections
 import json
 import math
+import random
 import re
+import threading
+import time
 import urllib.request
 from typing import Any, Callable
 
 from memslate.config import MemSlateConfig
 
-USER_AGENT = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-)
+try:
+    import httpx
+
+    HAS_HTTPX = True
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore[assignment]
+    HAS_HTTPX = False
+
+try:
+    from fastembed.rerank.cross_encoder import TextCrossEncoder  # type: ignore[import-untyped]
+
+    HAS_CROSS_ENCODER = True
+except ImportError:  # pragma: no cover
+    TextCrossEncoder = None
+    HAS_CROSS_ENCODER = False
+
+_CROSS_ENCODER_LOCK = threading.Lock()
+_CROSS_ENCODER_CACHE: dict[str, Any] = {}
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+")
 
@@ -52,12 +69,11 @@ _STOPWORDS = {
     "for",
 }
 
-# Bilingual intent & synonym expansion map for offline query rewriting
 _SYNONYM_EXPANSIONS: dict[str, list[str]] = {
     "live": ["live", "moved", "reside", "city", "location"],
     "lives": ["live", "moved", "reside", "city", "location"],
     "where": ["live", "moved", "location", "works"],
-    "home": ["live", "moved", "city"],
+    "home": ["live", "moved", "city", "residence"],
     "city": ["live", "moved", "San Francisco", "New York", "Seattle"],
     "work": ["work", "works", "employer", "company", "role"],
     "job": ["work", "works", "role", "employer"],
@@ -66,6 +82,7 @@ _SYNONYM_EXPANSIONS: dict[str, list[str]] = {
     "ide": ["IDE", "editor", "prefer", "use"],
     "database": ["database", "PostgreSQL", "SQLite", "Redis", "uses"],
     "db": ["database", "PostgreSQL", "SQLite", "uses"],
+    "cloud": ["AWS", "GCP", "Google Cloud", "Amazon Web Services", "migrated"],
     "住": ["住在", "搬到", "定居", "城市"],
     "工作": ["工作", "任职", "公司", "负责"],
     "编辑器": ["编辑器", "习惯用", "偏好", "IDE"],
@@ -78,13 +95,20 @@ def tokenize(text: str) -> list[str]:
     tokens: list[str] = []
     for raw in _TOKEN_RE.findall((text or "").lower()):
         if "\u4e00" <= raw[0] <= "\u9fff":
-            # Emit individual CJK characters + 2-char words for high recall
             tokens.extend(list(raw))
             for i in range(len(raw) - 1):
                 tokens.append(raw[i : i + 2])
         else:
             tokens.append(raw)
     return tokens
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
 
 
 class QueryRewriter:
@@ -97,6 +121,12 @@ class QueryRewriter:
     ) -> None:
         self.config = config
         self.llm_transport = llm_transport
+        self._http = httpx.Client(timeout=20.0) if HAS_HTTPX else None
+
+    def close(self) -> None:
+        if self._http is not None:
+            self._http.close()
+            self._http = None
 
     def rewrite(self, query: str) -> list[str]:
         raw = (query or "").strip()
@@ -108,7 +138,7 @@ class QueryRewriter:
             if custom:
                 return list(dict.fromkeys([raw, *custom]))[:4]
 
-        if self.config.llm_provider.lower() == "openai" and self.config.llm_api_key:
+        if self.config.llm_provider.lower() in ("auto", "openai") and self.config.llm_api_key:
             try:
                 llm_queries = self._rewrite_via_llm(raw)
                 if llm_queries:
@@ -116,9 +146,9 @@ class QueryRewriter:
             except Exception:
                 pass
 
-        return self._rewrite_heuristic(raw)
+        return self._rewrite_syntactic(raw)
 
-    def _rewrite_heuristic(self, query: str) -> list[str]:
+    def _rewrite_syntactic(self, query: str) -> list[str]:
         variants: list[str] = [query]
         cleaned_cn = _CN_NOISE_RE.sub("", query).rstrip("？?。！! ")
         if cleaned_cn and cleaned_cn != query:
@@ -166,24 +196,26 @@ class QueryRewriter:
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.config.llm_api_key}",
-                "User-Agent": USER_AGENT,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.config.llm_api_key}"}
+        if self._http is not None:
+            resp = self._http.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            body = resp.json()
+        else:
+            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=20) as u_resp:
+                body = json.loads(u_resp.read().decode("utf-8"))
         parsed = json.loads(body["choices"][0]["message"]["content"])
         return [str(q).strip() for q in parsed.get("queries", []) if str(q).strip()]
 
 
 class RerankerService:
-    """Cross-encoder API (/v1/rerank), LLM listwise, and local IDF+span proximity reranker."""
+    """
+    Production Cross-Encoder Reranker:
+    - `fastembed`: Local ONNX `TextCrossEncoder` (e.g. `Xenova/ms-marco-MiniLM-L-6-v2`)
+    - `rerank_api`: Standard `/v1/rerank` HTTP API (Jina / Cohere / vLLM / TEI / BGE) with backoff
+    - `bm25_span`: Deterministic IDF + bigram + window-span cross-scorer
+    """
 
     def __init__(
         self,
@@ -192,6 +224,30 @@ class RerankerService:
     ) -> None:
         self.config = config
         self.rerank_transport = rerank_transport
+        self.provider = self._resolve_provider(config.rerank_provider)
+        self._http = httpx.Client(timeout=25.0) if HAS_HTTPX else None
+
+    def _resolve_provider(self, raw: str) -> str:
+        p = (raw or "auto").lower()
+        if p == "auto":
+            if self.config.rerank_api_key:
+                return "rerank_api"
+            return "bm25_span"
+        if p == "local":
+            return "bm25_span"
+        return p
+
+    def _get_onnx_cross_encoder(self) -> Any:
+        model_name = self.config.rerank_model or "Xenova/ms-marco-MiniLM-L-6-v2"
+        with _CROSS_ENCODER_LOCK:
+            if model_name not in _CROSS_ENCODER_CACHE:
+                _CROSS_ENCODER_CACHE[model_name] = TextCrossEncoder(model_name=model_name)
+            return _CROSS_ENCODER_CACHE[model_name]
+
+    def close(self) -> None:
+        if self._http is not None:
+            self._http.close()
+            self._http = None
 
     def rerank(
         self,
@@ -207,12 +263,11 @@ class RerankerService:
 
         for cand, c_score in zip(candidates, cross_scores):
             base = float(cand.get("score", 0.0))
-            blended = min(1.0, 0.60 * c_score + 0.40 * base)
+            blended = min(1.0, 0.65 * c_score + 0.35 * base)
             cand["rerankScore"] = round(c_score, 4)
             cand["score"] = round(blended, 4)
 
         if mode == "aggregate":
-            # Boost candidates backed by multiple corroborating hits from the same source document
             doc_counts: dict[str, int] = collections.Counter(
                 str(c.get("documentId") or "") for c in candidates if c.get("documentId")
             )
@@ -236,12 +291,13 @@ class RerankerService:
         if self.rerank_transport is not None:
             return [max(0.0, min(1.0, float(s))) for s in self.rerank_transport(query, documents)]
 
-        provider = self.config.rerank_provider.lower()
-        if provider in ("rerank_api", "cohere", "jina", "vllm") and self.config.rerank_base_url:
-            try:
-                return self._score_via_rerank_api(query, documents)
-            except Exception:
-                pass
+        if self.provider == "fastembed" and HAS_CROSS_ENCODER:
+            encoder = self._get_onnx_cross_encoder()
+            raw_logits = list(encoder.rerank(query, documents))
+            return [_sigmoid(float(x)) for x in raw_logits]
+
+        if self.provider in ("rerank_api", "cohere", "jina", "vllm") and self.config.rerank_base_url:
+            return self._score_via_rerank_api(query, documents)
 
         return self._score_local_proximity_idf(query, documents)
 
@@ -253,32 +309,39 @@ class RerankerService:
             "documents": documents,
             "top_n": len(documents),
         }
-        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
+        headers = {"Content-Type": "application/json"}
         if self.config.rerank_api_key:
             headers["Authorization"] = f"Bearer {self.config.rerank_api_key}"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        body: dict[str, Any] = {}
+        for attempt in range(4):
+            if self._http is not None:
+                resp = self._http.post(url, json=payload, headers=headers)
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    time.sleep(0.4 * (2 ** attempt) + random.uniform(0.0, 0.15))
+                    continue
+                resp.raise_for_status()
+                body = resp.json()
+                break
+            else:
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=25) as u_resp:
+                    body = json.loads(u_resp.read().decode("utf-8"))
+                break
 
         scores = [0.0] * len(documents)
         for item in body.get("results", []):
             idx = int(item["index"])
             raw_s = float(item.get("relevance_score", item.get("score", 0.0)))
-            # Normalize logits if outside [0, 1] via sigmoid
-            norm_s = raw_s if 0.0 <= raw_s <= 1.0 else 1.0 / (1.0 + math.exp(-raw_s))
+            norm_s = raw_s if 0.0 <= raw_s <= 1.0 else _sigmoid(raw_s)
             if 0 <= idx < len(scores):
                 scores[idx] = norm_s
         return scores
 
     @staticmethod
     def _score_local_proximity_idf(query: str, documents: list[str]) -> list[float]:
-        """Cross-score query-document pairs using IDF-weighted coverage, bigrams, and span tightness."""
         q_tokens = [t for t in tokenize(query) if t not in _STOPWORDS] or tokenize(query)
         if not q_tokens:
             return [0.0 for _ in documents]
@@ -286,7 +349,6 @@ class RerankerService:
         doc_tokens_list = [tokenize(d) for d in documents]
         n_docs = len(documents)
 
-        # Compute smoothed IDF across candidate set
         idf: dict[str, float] = {}
         for qt in set(q_tokens):
             df = sum(1 for dt in doc_tokens_list if qt in dt)
@@ -306,13 +368,11 @@ class RerankerService:
             matched_idf = sum(idf[t] for t in set(q_tokens) if t in d_set)
             idf_cov = matched_idf / total_q_idf
 
-            # Ordered bigram overlap
             bigram_score = 0.0
             if q_bigrams and len(d_tokens) >= 2:
                 d_bigrams = {(d_tokens[i], d_tokens[i + 1]) for i in range(len(d_tokens) - 1)}
                 bigram_score = len(q_bigrams & d_bigrams) / len(q_bigrams)
 
-            # Minimal window span proximity for matched query tokens
             positions = [idx for idx, tok in enumerate(d_tokens) if tok in set(q_tokens)]
             span_score = 0.0
             if len(positions) >= 2:

@@ -60,6 +60,9 @@ class MemSlateConfig:
     notion_client_secret: str = ""
     notion_redirect_uri: str = ""
 
+    # Container / ONNX model cache directory (defaults to <data_dir>/models, with /opt/memslate/models image layer support)
+    model_cache_dir: str = ""
+
     # Chunking defaults
     chunk_size: int = 800
     chunk_overlap: int = 120
@@ -69,6 +72,16 @@ class MemSlateConfig:
             return Path(self.db_path)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         return self.data_dir / "memslate.db"
+
+    def resolved_model_cache_dir(self) -> Path:
+        if self.model_cache_dir.strip():
+            p = Path(self.model_cache_dir.strip())
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        base = self.db_path.parent if self.db_path is not None else self.data_dir
+        target = Path(base) / "models"
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
     @classmethod
     def from_env(cls) -> "MemSlateConfig":
@@ -95,6 +108,11 @@ class MemSlateConfig:
 
         llm_provider = os.environ.get("MEMSLATE_LLM_PROVIDER", "auto").strip()
         rerank_provider = os.environ.get("MEMSLATE_RERANK_PROVIDER", "auto").strip()
+        model_cache_dir = (
+            os.environ.get("MEMSLATE_MODEL_CACHE_DIR")
+            or os.environ.get("FASTEMBED_CACHE_PATH")
+            or ""
+        ).strip()
 
         enable_worker = os.environ.get(
             "MEMSLATE_ENABLE_WORKER",
@@ -127,6 +145,7 @@ class MemSlateConfig:
             notion_client_id=os.environ.get("NOTION_CLIENT_ID", ""),
             notion_client_secret=os.environ.get("NOTION_CLIENT_SECRET", ""),
             notion_redirect_uri=os.environ.get("NOTION_REDIRECT_URI", ""),
+            model_cache_dir=model_cache_dir,
             chunk_size=int(os.environ.get("MEMSLATE_CHUNK_SIZE", "800")),
             chunk_overlap=int(os.environ.get("MEMSLATE_CHUNK_OVERLAP", "120")),
         )

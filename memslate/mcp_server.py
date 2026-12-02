@@ -485,16 +485,70 @@ class MemSlateMCPServer:
                 writer.flush()
 
 
+def _serve_remote_http_bridge(
+    endpoint_url: str,
+    api_key: str = "",
+    in_stream: io.TextIOBase | None = None,
+    out_stream: io.TextIOBase | None = None,
+) -> int:
+    import urllib.request
+
+    reader = in_stream or sys.stdin
+    writer = out_stream or sys.stdout
+    session_id: str | None = None
+
+    for raw_line in reader:
+        line = raw_line.strip()
+        if not line:
+            continue
+        hdrs = {"Content-Type": "application/json"}
+        if api_key:
+            hdrs["Authorization"] = f"Bearer {api_key}"
+        if session_id:
+            hdrs["Mcp-Session-Id"] = session_id
+
+        req = urllib.request.Request(endpoint_url, data=line.encode("utf-8"), headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+                if sid:
+                    session_id = sid
+                if resp.status == 202:
+                    continue
+                body_text = resp.read().decode("utf-8", errors="replace").strip()
+                if body_text:
+                    writer.write(body_text + "\n")
+                    writer.flush()
+        except Exception as exc:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
+            writer.write(json.dumps(err, ensure_ascii=False) + "\n")
+            writer.flush()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from memslate.engine import MemSlateEngine
 
     cfg = MemSlateConfig.from_env()
-    parser = argparse.ArgumentParser(prog="memslate-mcp", description="MemSlate Native MCP Server")
+    parser = argparse.ArgumentParser(prog="memslate-mcp", description="MemSlate Native MCP Server (stdio / HTTP bridge)")
     parser.add_argument("--db", default=str(cfg.resolved_db_path()), help="Path to SQLite database file")
     parser.add_argument("--namespace", default="default", help="Initial active namespace/space")
+    parser.add_argument(
+        "--url",
+        default="",
+        help="Optional running MemSlate container base URL (e.g. https://memory.example.com) to bridge over HTTP",
+    )
+    parser.add_argument("--api-key", default=cfg.api_key, help="Optional API key when bridging via --url")
     args = parser.parse_args(argv)
 
+    if args.url.strip():
+        base = args.url.strip().rstrip("/")
+        mcp_url = base if base.endswith("/mcp") else f"{base}/ns/{args.namespace}/mcp"
+        return _serve_remote_http_bridge(mcp_url, api_key=args.api_key)
+
     cfg.db_path = Path(args.db)
+    # Disable duplicate background job worker when attached via `docker exec -i memslate memslate-mcp`
+    cfg.enable_worker = False
     engine = MemSlateEngine(cfg)
     mcp = MemSlateMCPServer(engine, default_namespace=args.namespace)
     try:

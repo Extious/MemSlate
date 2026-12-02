@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any, Sequence
 
 from memslate.config import MemSlateConfig
@@ -123,15 +125,29 @@ class EmbeddingService:
         model_name = self.config.embedding_model or "BAAI/bge-small-en-v1.5"
         with _FASTEMBED_LOCK:
             if model_name not in _FASTEMBED_CACHE:
-                try:
-                    _FASTEMBED_CACHE[model_name] = TextEmbedding(model_name=model_name, local_files_only=True)
-                except Exception:
-                    if (self.config.embedding_provider or "auto").lower() == "auto":
-                        # Probe reachability quickly before blocking on multi-retry download
-                        req = urllib.request.Request("https://huggingface.co", method="HEAD")
-                        with urllib.request.urlopen(req, timeout=1.5):
-                            pass
-                    _FASTEMBED_CACHE[model_name] = TextEmbedding(model_name=model_name)
+                cache_candidates = []
+                baked = Path("/opt/memslate/models")
+                if baked.is_dir():
+                    cache_candidates.append(str(baked))
+                vol_cache = str(self.config.resolved_model_cache_dir())
+                if vol_cache not in cache_candidates:
+                    cache_candidates.append(vol_cache)
+
+                for cdir in cache_candidates:
+                    try:
+                        _FASTEMBED_CACHE[model_name] = TextEmbedding(
+                            model_name=model_name, cache_dir=cdir, local_files_only=True
+                        )
+                        return _FASTEMBED_CACHE[model_name]
+                    except Exception:
+                        continue
+
+                if (self.config.embedding_provider or "auto").lower() == "auto":
+                    hf_url = os.environ.get("HF_ENDPOINT", "https://huggingface.co").strip() or "https://huggingface.co"
+                    req = urllib.request.Request(hf_url, method="HEAD")
+                    with urllib.request.urlopen(req, timeout=2.0):
+                        pass
+                _FASTEMBED_CACHE[model_name] = TextEmbedding(model_name=model_name, cache_dir=vol_cache)
             return _FASTEMBED_CACHE[model_name]
 
     def close(self) -> None:

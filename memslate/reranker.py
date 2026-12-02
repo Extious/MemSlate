@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from memslate.config import MemSlateConfig
@@ -241,7 +242,17 @@ class RerankerService:
         model_name = self.config.rerank_model or "Xenova/ms-marco-MiniLM-L-6-v2"
         with _CROSS_ENCODER_LOCK:
             if model_name not in _CROSS_ENCODER_CACHE:
-                _CROSS_ENCODER_CACHE[model_name] = TextCrossEncoder(model_name=model_name)
+                baked = Path("/opt/memslate/models")
+                vol_cache = str(self.config.resolved_model_cache_dir())
+                for cdir in ([str(baked), vol_cache] if baked.is_dir() else [vol_cache]):
+                    try:
+                        _CROSS_ENCODER_CACHE[model_name] = TextCrossEncoder(
+                            model_name=model_name, cache_dir=cdir, local_files_only=True
+                        )
+                        return _CROSS_ENCODER_CACHE[model_name]
+                    except Exception:
+                        continue
+                _CROSS_ENCODER_CACHE[model_name] = TextCrossEncoder(model_name=model_name, cache_dir=vol_cache)
             return _CROSS_ENCODER_CACHE[model_name]
 
     def close(self) -> None:

@@ -385,6 +385,30 @@ class FastAPIASGIIntegrationTests(unittest.IsolatedAsyncioTestCase):
             top = data["results"][0]
             self.assertIn("rerankScore", top)
 
+    async def test_docker_model_cache_resolution_and_healthcheck_cli(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from memslate.__main__ import main as cli_main
+
+        cache_path = self.cfg.resolved_model_cache_dir()
+        self.assertTrue(cache_path.is_dir())
+        self.assertEqual(cache_path.name, "models")
+
+        _, health_payload, _ = self.engine.mcp.engine.store and MemSlateRouter(self.engine).dispatch_with_headers(
+            "GET", "/health", {}, b""
+        )
+        fake_resp = MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = json.dumps(health_payload).encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+
+        with patch("urllib.request.urlopen", return_value=fake_resp):
+            rc = cli_main(["--host", "0.0.0.0", "--port", "6767", "--db", str(self.cfg.db_path), "--healthcheck"])
+            self.assertEqual(rc, 0)
+
+        with patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
+            rc_fail = cli_main(["--host", "0.0.0.0", "--port", "6767", "--db", str(self.cfg.db_path), "--healthcheck"])
+            self.assertEqual(rc_fail, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

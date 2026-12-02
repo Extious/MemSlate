@@ -1,8 +1,18 @@
 services:
   memslate:
-    build: .
+    image: memslate:1.1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-true}
+        PRELOAD_RERANKER: ${PRELOAD_RERANKER:-false}
+        EMBEDDING_MODEL: ${MEMSLATE_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+        RERANK_MODEL: ${MEMSLATE_RERANK_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+        HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
     container_name: memslate
     restart: unless-stopped
+    stop_grace_period: 20s
     ports:
       - "${MEMSLATE_PORT:-6767}:6767"
     environment:
@@ -10,17 +20,59 @@ services:
       - MEMSLATE_PORT=6767
       - MEMSLATE_DATA_DIR=/data
       - MEMSLATE_API_KEY=${MEMSLATE_API_KEY:-}
-      - MEMSLATE_EMBEDDING_PROVIDER=${MEMSLATE_EMBEDDING_PROVIDER:-local}
+      - MEMSLATE_ENABLE_WORKER=${MEMSLATE_ENABLE_WORKER:-true}
+      - MEMSLATE_WORKER_CONCURRENCY=${MEMSLATE_WORKER_CONCURRENCY:-2}
+      - MEMSLATE_VECTOR_BACKEND=${MEMSLATE_VECTOR_BACKEND:-auto}
+      - MEMSLATE_EMBEDDING_PROVIDER=${MEMSLATE_EMBEDDING_PROVIDER:-auto}
+      - MEMSLATE_EMBEDDING_MODEL=${MEMSLATE_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      - MEMSLATE_EMBEDDING_DIMENSIONS=${MEMSLATE_EMBEDDING_DIMENSIONS:-384}
       - MEMSLATE_EMBEDDING_BASE_URL=${MEMSLATE_EMBEDDING_BASE_URL:-https://api.openai.com/v1}
       - MEMSLATE_EMBEDDING_API_KEY=${MEMSLATE_EMBEDDING_API_KEY:-}
-      - MEMSLATE_EMBEDDING_MODEL=${MEMSLATE_EMBEDDING_MODEL:-text-embedding-3-small}
-      - MEMSLATE_EMBEDDING_DIMENSIONS=${MEMSLATE_EMBEDDING_DIMENSIONS:-384}
-      - MEMSLATE_LLM_PROVIDER=${MEMSLATE_LLM_PROVIDER:-heuristic}
+      - MEMSLATE_LLM_PROVIDER=${MEMSLATE_LLM_PROVIDER:-auto}
       - MEMSLATE_LLM_BASE_URL=${MEMSLATE_LLM_BASE_URL:-https://api.openai.com/v1}
       - MEMSLATE_LLM_API_KEY=${MEMSLATE_LLM_API_KEY:-}
       - MEMSLATE_LLM_MODEL=${MEMSLATE_LLM_MODEL:-gpt-4o-mini}
+      - MEMSLATE_RERANK_PROVIDER=${MEMSLATE_RERANK_PROVIDER:-auto}
+      - MEMSLATE_RERANK_MODEL=${MEMSLATE_RERANK_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+      - MEMSLATE_RERANK_BASE_URL=${MEMSLATE_RERANK_BASE_URL:-https://api.jina.ai/v1}
+      - MEMSLATE_RERANK_API_KEY=${MEMSLATE_RERANK_API_KEY:-}
+      - MEMSLATE_POSTGRES_DSN=${MEMSLATE_POSTGRES_DSN:-}
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
+      - NOTION_CLIENT_ID=${NOTION_CLIENT_ID:-}
+      - NOTION_CLIENT_SECRET=${NOTION_CLIENT_SECRET:-}
+      - NOTION_REDIRECT_URI=${NOTION_REDIRECT_URI:-}
     volumes:
       - memslate_data:/data
+    healthcheck:
+      test: ["CMD", "memslate", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # Optional PostgreSQL + pgvector backend (`docker compose --profile postgres up -d`)
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: memslate-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-memslate}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-memslate}
+      - POSTGRES_DB=${POSTGRES_DB:-memslate}
+    volumes:
+      - memslate_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-memslate} -d ${POSTGRES_DB:-memslate}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   memslate_data:
+  memslate_pgdata:
